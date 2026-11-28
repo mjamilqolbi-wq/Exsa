@@ -1,0 +1,6 @@
+{
+  "name": "TERRAFORGE EX-320 — Excavator Simulator 3D",
+  "description": "Simulator ekskavator hidrolik 3D dengan kontrol dual-joystick realistis, peta tambang luas, dan sistem fisika tanah dinamis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
