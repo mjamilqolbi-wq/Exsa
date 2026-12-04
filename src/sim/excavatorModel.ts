@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { EngineState } from '../types/simulator';
+import { BucketTypeId, EngineState } from '../types/simulator';
 import { MaterialLibrary } from './materials';
 
 const _worldA = new THREE.Vector3();
@@ -139,8 +139,17 @@ export class ExcavatorModel {
   public readonly bucketBottomRightAnchor = new THREE.Object3D();
   public readonly bucketBackAnchor = new THREE.Object3D();
   public readonly bucketDumpAnchor = new THREE.Object3D();
+  public readonly grappleGrabAnchor = new THREE.Object3D();
+  public readonly boomLowerAnchor = new THREE.Object3D();
+  public readonly boomMidAnchor = new THREE.Object3D();
+  public readonly stickUpperAnchor = new THREE.Object3D();
+  public readonly stickMidAnchor = new THREE.Object3D();
   public readonly cabCamAnchor = new THREE.Object3D();
   public readonly bucketCamAnchor = new THREE.Object3D();
+  public readonly exhaustTipAnchor = new THREE.Object3D();
+  public readonly exhaustDirAnchor = new THREE.Object3D();
+  public readonly engineSmokeAnchor = new THREE.Object3D();
+  public readonly hydraulicLeakAnchor = new THREE.Object3D();
 
   // Animated articulated track shoe InstancedMeshes
   private readonly leftTrackShoes: THREE.InstancedMesh;
@@ -149,6 +158,16 @@ export class ExcavatorModel {
   private rightTrackPhase = 0;
 
   // Dynamic visual sub-elements
+  private readonly bucketVariantGroups: Record<BucketTypeId, THREE.Group> = {
+    standard: new THREE.Group(),
+    trenching: new THREE.Group(),
+    grading: new THREE.Group(),
+    rock_heavy: new THREE.Group(),
+    log_grapple: new THREE.Group(),
+  };
+  private readonly grappleFrontJawPivot = new THREE.Group();
+  private readonly grappleRearJawPivot = new THREE.Group();
+  private grappleClampCylRod: THREE.Mesh | null = null;
   private readonly dirtMoundGroup: THREE.Group;
   private readonly dirtCoreMesh: THREE.Mesh;
   private readonly dirtClods: { mesh: THREE.Mesh; threshold: number; targetScale: THREE.Vector3; baseY: number }[] = [];
@@ -234,6 +253,23 @@ export class ExcavatorModel {
   private readonly workLightMeshes: THREE.Mesh[] = [];
   private lightsEnabled = true;
 
+  // Physical damage visual layers (body scuffs/dents, engine soot, hydraulic oil leaks, bucket wear)
+  private readonly ownDamageGeos: THREE.BufferGeometry[] = [];
+  private readonly ownDamageMats: THREE.Material[] = [];
+  private readonly scrapeMat: THREE.MeshStandardMaterial;
+  private readonly dentSteelMat: THREE.MeshStandardMaterial;
+  private readonly engineSootMat: THREE.MeshStandardMaterial;
+  private readonly hydraulicOilMat: THREE.MeshStandardMaterial;
+  private readonly bucketWearMat: THREE.MeshStandardMaterial;
+  private readonly bodyDamageGroup = new THREE.Group();
+  private readonly engineDamageGroup = new THREE.Group();
+  private readonly hydraulicDamageGroup = new THREE.Group();
+  private readonly bucketDamageGroups: THREE.Group[] = [];
+  private rearBumperMesh: THREE.Mesh | null = null;
+  private topEngineHoodMesh: THREE.Mesh | null = null;
+  private cabRightSkirtDentMesh: THREE.Mesh | null = null;
+  private lastDamageSig = '';
+
   // 1:1 Joint angles (radians)
   public swingAngle = 0;
   public boomAngle = -0.38;
@@ -241,6 +277,61 @@ export class ExcavatorModel {
   public bucketAngle = -0.35;
 
   constructor(materials: MaterialLibrary) {
+    this.scrapeMat = new THREE.MeshStandardMaterial({
+      color: 0x3b3835,
+      roughness: 0.78,
+      metalness: 0.52,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    this.dentSteelMat = new THREE.MeshStandardMaterial({
+      color: 0x524b44,
+      roughness: 0.58,
+      metalness: 0.72,
+      transparent: true,
+      opacity: 0,
+    });
+    this.engineSootMat = new THREE.MeshStandardMaterial({
+      color: 0x161514,
+      roughness: 0.94,
+      metalness: 0.08,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    this.hydraulicOilMat = new THREE.MeshStandardMaterial({
+      color: 0x1a140d,
+      roughness: 0.14,
+      metalness: 0.28,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    this.bucketWearMat = new THREE.MeshStandardMaterial({
+      color: 0x9ca3af,
+      roughness: 0.42,
+      metalness: 0.82,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    this.ownDamageMats.push(
+      this.scrapeMat,
+      this.dentSteelMat,
+      this.engineSootMat,
+      this.hydraulicOilMat,
+      this.bucketWearMat,
+    );
+
     this.root.add(this.chassisPivot);
 
     // Contact shadow plane matched to 1:1 undercarriage footprint
@@ -266,11 +357,17 @@ export class ExcavatorModel {
     this.boomPivot.position.set(-0.14, 0.72, 0.42);
     this.turret.add(this.boomPivot);
     this.buildBoom(materials);
+    this.boomLowerAnchor.position.set(0, 1.30, 1.35);
+    this.boomMidAnchor.position.set(0, 2.35, 3.05);
+    this.boomPivot.add(this.boomLowerAnchor, this.boomMidAnchor);
 
     // 4. 1:1 ELONGATED DIPPER STICK / SENDOK ARM (3.65m length, at boom tip (0, 3.05, 5.75))
     this.stickPivot.position.set(0, 3.05, 5.75);
     this.boomPivot.add(this.stickPivot);
     this.buildStick(materials);
+    this.stickUpperAnchor.position.set(0, -0.45, 0.10);
+    this.stickMidAnchor.position.set(0, -1.85, 0.14);
+    this.stickPivot.add(this.stickUpperAnchor, this.stickMidAnchor);
 
     // 5. 1:1 ELONGATED ROCK/TRENCHING BUCKET (at stick tip (0, -3.65, 0.20))
     this.bucketPivot.position.set(0, -3.65, 0.20);
@@ -355,6 +452,9 @@ export class ExcavatorModel {
 
     this.bucketCamAnchor.position.set(-2.4, -2.25, -1.45);
     this.stickPivot.add(this.bucketCamAnchor);
+
+    // 8. 3D Physical Damage Overlay Meshes (hidden until wear/collision occurs)
+    this.buildDamageVisualOverlays();
 
     this.applyJointAngles();
   }
@@ -683,6 +783,7 @@ export class ExcavatorModel {
     const bumper = new THREE.Mesh(new THREE.BoxGeometry(2.45, 0.18, 0.08), materials.hazardStripe);
     bumper.position.set(0, 0.40, -2.59);
     this.turret.add(bumper);
+    this.rearBumperMesh = bumper;
 
     [-1.02, 1.02].forEach((lx) => {
       const tail = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.10, 0.05), materials.brakeLightEmissive);
@@ -718,6 +819,7 @@ export class ExcavatorModel {
     const topHood = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.14, 1.65), materials.darkChassis);
     topHood.position.set(-0.45, 1.22, -0.78);
     this.turret.add(topHood);
+    this.topEngineHoodMesh = topHood;
 
     const topLouver = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 1.25), materials.louverPanel);
     topLouver.rotation.x = -Math.PI / 2;
@@ -743,6 +845,9 @@ export class ExcavatorModel {
     const pipeTip = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.075, 0.34, 12), materials.chromeRod);
     pipeTip.position.set(-0.68, 2.02, -1.24);
     pipeTip.rotation.x = -0.35;
+    this.exhaustTipAnchor.position.set(0, 0.17, 0);
+    this.exhaustDirAnchor.position.set(0, 1.17, 0);
+    pipeTip.add(this.exhaustTipAnchor, this.exhaustDirAnchor);
     this.turret.add(pipeTip);
 
     // Air Pre-Cleaner Intake Dome
@@ -1816,7 +1921,16 @@ export class ExcavatorModel {
   }
 
   private buildBucket(materials: MaterialLibrary): { group: THREE.Group; core: THREE.Mesh } {
-    // 1:1 Elongated Heavy Trenching/Rock Bucket (Longer scoop reach & deeper bowl)
+    // Shared Top Hinge Bracket Ears matching 4-bar linkage pin width
+    const earGeo = new THREE.BoxGeometry(0.10, 0.38, 0.54);
+    [-0.18, 0.18].forEach((ex) => {
+      const ear = new THREE.Mesh(earGeo, materials.gunmetalSteel);
+      ear.position.set(ex, 0.14, 0.18);
+      ear.castShadow = true;
+      this.bucketPivot.add(ear);
+    });
+
+    // Shared Base Bucket Shell Profile & Side Cheek Geometry (extruded cleanly per variant width)
     const bShape = new THREE.Shape();
     bShape.moveTo(-0.08, 0.18);
     bShape.lineTo(0.50, 0.28);
@@ -1830,22 +1944,6 @@ export class ExcavatorModel {
     bShape.lineTo(-0.08, 0.0);
     bShape.closePath();
 
-    const bucketGeo = new THREE.ExtrudeGeometry(bShape, {
-      depth: 1.08,
-      bevelEnabled: true,
-      bevelThickness: 0.02,
-      bevelSize: 0.02,
-      bevelSegments: 2,
-    });
-    bucketGeo.translate(0, 0, -0.54);
-    bucketGeo.rotateY(-Math.PI / 2);
-
-    const bucketMesh = new THREE.Mesh(bucketGeo, materials.bucketSteel);
-    bucketMesh.castShadow = true;
-    bucketMesh.receiveShadow = true;
-    this.bucketPivot.add(bucketMesh);
-
-    // 3 External Curved Wear Ribs
     const ribShape = new THREE.Shape();
     ribShape.moveTo(0.58, 0.02);
     ribShape.quadraticCurveTo(1.00, -0.24, 0.94, -0.84);
@@ -1854,19 +1952,10 @@ export class ExcavatorModel {
     ribShape.quadraticCurveTo(0.74, -1.22, 0.86, -0.80);
     ribShape.quadraticCurveTo(0.92, -0.22, 0.52, 0.02);
     ribShape.closePath();
-
     const ribGeo = new THREE.ExtrudeGeometry(ribShape, { depth: 0.08, bevelEnabled: false });
     ribGeo.translate(0, 0, -0.04);
     ribGeo.rotateY(-Math.PI / 2);
 
-    [-0.36, 0, 0.36].forEach((rx) => {
-      const rib = new THREE.Mesh(ribGeo, materials.gunmetalSteel);
-      rib.position.x = rx;
-      rib.castShadow = true;
-      this.bucketPivot.add(rib);
-    });
-
-    // Enclosed Side Cheek Plates
     const sidePlateShape = new THREE.Shape();
     sidePlateShape.moveTo(-0.08, 0.16);
     sidePlateShape.lineTo(0.49, 0.26);
@@ -1875,7 +1964,6 @@ export class ExcavatorModel {
     sidePlateShape.lineTo(-0.68, -1.16);
     sidePlateShape.lineTo(-0.22, -0.40);
     sidePlateShape.closePath();
-
     const sidePlateGeo = new THREE.ExtrudeGeometry(sidePlateShape, {
       depth: 0.055,
       bevelEnabled: false,
@@ -1883,46 +1971,322 @@ export class ExcavatorModel {
     sidePlateGeo.translate(0, 0, -0.0275);
     sidePlateGeo.rotateY(-Math.PI / 2);
 
-    [-0.54, 0.54].forEach((sx) => {
-      const plate = new THREE.Mesh(sidePlateGeo, materials.bucketSteel);
-      plate.position.x = sx;
-      plate.castShadow = true;
-      plate.receiveShadow = true;
-      this.bucketPivot.add(plate);
-
-      const sc = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.52, 0.14), materials.gunmetalSteel);
-      sc.position.set(sx, -0.92, -0.46);
-      sc.rotation.x = 0.45;
-      this.bucketPivot.add(sc);
-    });
-
-    // Top Hinge Bracket Ears
-    const earGeo = new THREE.BoxGeometry(0.10, 0.38, 0.54);
-    [-0.18, 0.18].forEach((ex) => {
-      const ear = new THREE.Mesh(earGeo, materials.gunmetalSteel);
-      ear.position.set(ex, 0.14, 0.18);
-      ear.castShadow = true;
-      this.bucketPivot.add(ear);
-    });
-
-    // 5 Heavy Tooth Adapters + Forged Digging Teeth facing downward/inward (-Z, -Y)
     const adapterGeo = new THREE.BoxGeometry(0.11, 0.10, 0.20);
     const toothGeo = new THREE.ConeGeometry(0.066, 0.32, 4);
     toothGeo.rotateY(Math.PI / 4);
     toothGeo.rotateX(-Math.PI / 2);
 
+    const buildShellGroup = (
+      widthM: number,
+      ribPositions: number[],
+      shellMat: THREE.Material,
+      ribMat: THREE.Material,
+      includeSideCutters: boolean,
+    ): THREE.Group => {
+      const grp = new THREE.Group();
+      const half = widthM * 0.5;
+      const shellGeo = new THREE.ExtrudeGeometry(bShape, {
+        depth: widthM,
+        bevelEnabled: true,
+        bevelThickness: 0.02,
+        bevelSize: 0.02,
+        bevelSegments: 2,
+      });
+      shellGeo.translate(0, 0, -half);
+      shellGeo.rotateY(-Math.PI / 2);
+      const shell = new THREE.Mesh(shellGeo, shellMat);
+      shell.castShadow = true;
+      shell.receiveShadow = true;
+      grp.add(shell);
+
+      for (const rx of ribPositions) {
+        const rib = new THREE.Mesh(ribGeo, ribMat);
+        rib.position.x = rx;
+        rib.castShadow = true;
+        grp.add(rib);
+      }
+
+      for (const sx of [-half, half]) {
+        const plate = new THREE.Mesh(sidePlateGeo, shellMat);
+        plate.position.x = sx;
+        plate.castShadow = true;
+        plate.receiveShadow = true;
+        grp.add(plate);
+
+        if (includeSideCutters) {
+          const sc = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.52, 0.14), ribMat);
+          sc.position.set(sx, -0.92, -0.46);
+          sc.rotation.x = 0.45;
+          grp.add(sc);
+        }
+      }
+
+      // Cross-brace top bar connecting narrow/wide cheeks neatly to hinge ears
+      if (widthM > 1.2 || widthM < 0.8) {
+        const bar = new THREE.Mesh(
+          new THREE.BoxGeometry(Math.max(widthM, 0.56), 0.11, 0.16),
+          ribMat,
+        );
+        bar.position.set(0, 0.22, 0.16);
+        bar.castShadow = true;
+        grp.add(bar);
+      }
+      return grp;
+    };
+
+    // --- 1. STANDARD GP BUCKET (1.08m, 5 forged teeth) ---
+    const stdGroup = buildShellGroup(1.08, [-0.36, 0, 0.36], materials.bucketSteel, materials.gunmetalSteel, true);
     for (let t = -2; t <= 2; t++) {
       const adapter = new THREE.Mesh(adapterGeo, materials.gunmetalSteel);
       adapter.position.set(t * 0.22, -1.13, -0.65);
       adapter.rotation.x = -0.22;
-      this.bucketPivot.add(adapter);
+      stdGroup.add(adapter);
 
       const tooth = new THREE.Mesh(toothGeo, materials.bucketTeeth);
       tooth.position.set(t * 0.22, -1.17, -0.81);
       tooth.rotation.x = -0.22;
       tooth.castShadow = true;
-      this.bucketPivot.add(tooth);
+      stdGroup.add(tooth);
     }
+    this.bucketVariantGroups.standard = stdGroup;
+    this.bucketPivot.add(stdGroup);
+
+    // --- 2. NARROW TRENCHING BUCKET (0.62m, 3 heavy deep-cut teeth) ---
+    const trenchGroup = buildShellGroup(0.62, [-0.17, 0.17], materials.bucketSteel, materials.yellowAccent, true);
+    const longToothGeo = new THREE.ConeGeometry(0.062, 0.38, 4);
+    longToothGeo.rotateY(Math.PI / 4);
+    longToothGeo.rotateX(-Math.PI / 2);
+    for (let t = -1; t <= 1; t++) {
+      const adapter = new THREE.Mesh(adapterGeo, materials.gunmetalSteel);
+      adapter.position.set(t * 0.20, -1.13, -0.66);
+      adapter.rotation.x = -0.24;
+      trenchGroup.add(adapter);
+
+      const tooth = new THREE.Mesh(longToothGeo, materials.bucketTeeth);
+      tooth.position.set(t * 0.20, -1.18, -0.85);
+      tooth.rotation.x = -0.24;
+      tooth.castShadow = true;
+      trenchGroup.add(tooth);
+    }
+    trenchGroup.visible = false;
+    this.bucketVariantGroups.trenching = trenchGroup;
+    this.bucketPivot.add(trenchGroup);
+
+    // --- 3. WIDE GRADING / DITCHING BUCKET (1.72m, smooth bolt-on flat cutting edge, zero teeth) ---
+    const gradeGroup = buildShellGroup(
+      1.72,
+      [-0.68, -0.24, 0.24, 0.68],
+      materials.darkChassis,
+      materials.yellowAccent,
+      false,
+    );
+    const flatBlade = new THREE.Mesh(
+      new THREE.BoxGeometry(1.78, 0.075, 0.22),
+      materials.bucketTeeth,
+    );
+    flatBlade.position.set(0, -1.15, -0.73);
+    flatBlade.rotation.x = -0.2;
+    flatBlade.castShadow = true;
+    gradeGroup.add(flatBlade);
+    // Lateral side wear wings
+    [-0.86, 0.86].forEach((wx) => {
+      const wing = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.16, 0.68), materials.yellowAccent);
+      wing.position.set(wx, -1.04, -0.35);
+      wing.rotation.x = -0.18;
+      gradeGroup.add(wing);
+    });
+    gradeGroup.visible = false;
+    this.bucketVariantGroups.grading = gradeGroup;
+    this.bucketPivot.add(gradeGroup);
+
+    // --- 4. HEAVY ROCK & GOLD MINING V-EDGE BUCKET (1.24m, 6 oversized chevron rock teeth & armor gussets) ---
+    const rockGroup = buildShellGroup(
+      1.24,
+      [-0.46, -0.16, 0.16, 0.46],
+      materials.gunmetalSteel,
+      materials.yellowAccent,
+      true,
+    );
+    // Heavy V-nose cutting lip plate + serrated rock cheek armor
+    const vLipLeft = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.09, 0.26), materials.darkChassis);
+    vLipLeft.position.set(-0.30, -1.14, -0.71);
+    vLipLeft.rotation.set(-0.22, -0.18, 0);
+    rockGroup.add(vLipLeft);
+    const vLipRight = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.09, 0.26), materials.darkChassis);
+    vLipRight.position.set(0.30, -1.14, -0.71);
+    vLipRight.rotation.set(-0.22, 0.18, 0);
+    rockGroup.add(vLipRight);
+
+    const rockToothGeo = new THREE.ConeGeometry(0.078, 0.39, 4);
+    rockToothGeo.rotateY(Math.PI / 4);
+    rockToothGeo.rotateX(-Math.PI / 2);
+    const rockOffsets = [-0.52, -0.31, -0.11, 0.11, 0.31, 0.52];
+    for (const rx of rockOffsets) {
+      const chevronZ = Math.abs(rx) < 0.2 ? -0.10 : Math.abs(rx) < 0.4 ? -0.05 : 0;
+      const adapter = new THREE.Mesh(adapterGeo, materials.yellowAccent);
+      adapter.position.set(rx, -1.13, -0.66 + chevronZ);
+      adapter.rotation.x = -0.22;
+      rockGroup.add(adapter);
+
+      const tooth = new THREE.Mesh(rockToothGeo, materials.bucketTeeth);
+      tooth.position.set(rx, -1.18, -0.84 + chevronZ);
+      tooth.rotation.x = -0.22;
+      tooth.castShadow = true;
+      rockGroup.add(tooth);
+    }
+    [-0.63, 0.63].forEach((sx) => {
+      const armor = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.72, 0.22), materials.yellowAccent);
+      armor.position.set(sx, -0.82, -0.34);
+      armor.rotation.x = 0.48;
+      rockGroup.add(armor);
+    });
+    rockGroup.visible = false;
+    this.bucketVariantGroups.rock_heavy = rockGroup;
+    this.bucketPivot.add(rockGroup);
+
+    // --- 5. HYDRAULIC LOG GRAPPLE (PENJEPIT KAYU GELONDONGAN) ---
+    const grappleGroup = new THREE.Group();
+    // Upper rotator neck & hydraulic swivel manifold block
+    const neckBlock = new THREE.Mesh(
+      new THREE.BoxGeometry(0.42, 0.34, 0.44),
+      materials.gunmetalSteel,
+    );
+    neckBlock.position.set(0, -0.06, 0.10);
+    neckBlock.castShadow = true;
+    grappleGroup.add(neckBlock);
+
+    const rotatorTurret = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.24, 0.28, 0.28, 16),
+      materials.darkChassis,
+    );
+    rotatorTurret.position.set(0, -0.34, 0.04);
+    rotatorTurret.castShadow = true;
+    grappleGroup.add(rotatorTurret);
+
+    // Brass swivel ports + twin aux hydraulic hoses feeding grapple jaws
+    [-0.14, 0.14].forEach((hx) => {
+      const port = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.07, 0.08), materials.brassFitting);
+      port.position.set(hx * 1.1, -0.26, 0.16);
+      grappleGroup.add(port);
+      const hoseCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(hx * 1.1, -0.26, 0.16),
+        new THREE.Vector3(hx * 1.65, -0.44, 0.24),
+        new THREE.Vector3(hx * 1.25, -0.62, 0.06),
+      ]);
+      grappleGroup.add(
+        new THREE.Mesh(new THREE.TubeGeometry(hoseCurve, 10, 0.018, 6, false), materials.hydraulicHose),
+      );
+    });
+
+    // Main yellow structural crossbeam yoke
+    const yokeBeam = new THREE.Mesh(
+      new THREE.BoxGeometry(0.96, 0.22, 0.42),
+      materials.yellowPaint,
+    );
+    yokeBeam.position.set(0, -0.54, 0.0);
+    yokeBeam.castShadow = true;
+    grappleGroup.add(yokeBeam);
+
+    // Jaw hinge pins & heavy end cheek gussets
+    [-0.38, 0.38].forEach((jx) => {
+      const gusset = new THREE.Mesh(
+        new THREE.BoxGeometry(0.10, 0.30, 0.56),
+        materials.gunmetalSteel,
+      );
+      gusset.position.set(jx, -0.62, 0.0);
+      gusset.castShadow = true;
+      grappleGroup.add(gusset);
+    });
+
+    const frontPin = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.055, 0.055, 1.02, 12).rotateZ(Math.PI / 2),
+      materials.chromeRod,
+    );
+    frontPin.position.set(0, -0.66, -0.18);
+    const rearPin = frontPin.clone();
+    rearPin.position.set(0, -0.66, 0.18);
+    grappleGroup.add(frontPin, rearPin);
+
+    // Opposing curved forged steel claw tine shape (extruded for twin-tine jaws)
+    const frontClawShape = new THREE.Shape();
+    frontClawShape.moveTo(-0.08, 0.08);
+    frontClawShape.lineTo(0.12, 0.06);
+    frontClawShape.quadraticCurveTo(0.46, -0.14, 0.50, -0.58);
+    frontClawShape.quadraticCurveTo(0.42, -0.94, 0.04, -1.04);
+    frontClawShape.lineTo(-0.08, -0.96);
+    frontClawShape.quadraticCurveTo(0.24, -0.82, 0.30, -0.52);
+    frontClawShape.quadraticCurveTo(0.28, -0.18, 0.0, -0.06);
+    frontClawShape.closePath();
+
+    const frontClawGeo = new THREE.ExtrudeGeometry(frontClawShape, {
+      depth: 0.09,
+      bevelEnabled: true,
+      bevelThickness: 0.014,
+      bevelSize: 0.012,
+      bevelSegments: 2,
+    });
+    frontClawGeo.translate(0, 0, -0.045);
+    frontClawGeo.rotateY(Math.PI / 2); // curves toward -Z
+
+    const rearClawGeo = frontClawGeo.clone();
+    rearClawGeo.rotateY(Math.PI); // curves toward +Z
+
+    const crossBraceGeo = new THREE.CylinderGeometry(0.055, 0.055, 0.84, 10);
+    crossBraceGeo.rotateZ(Math.PI / 2);
+
+    // Front animated claw jaw pivot (-Z side)
+    this.grappleFrontJawPivot.position.set(0, -0.66, -0.18);
+    [-0.36, 0.36].forEach((tx) => {
+      const tine = new THREE.Mesh(frontClawGeo, materials.darkChassis);
+      tine.position.set(tx, 0, 0);
+      tine.castShadow = true;
+      this.grappleFrontJawPivot.add(tine);
+    });
+    const fBrace = new THREE.Mesh(crossBraceGeo, materials.yellowAccent);
+    fBrace.position.set(0, -0.52, -0.34);
+    this.grappleFrontJawPivot.add(fBrace);
+    grappleGroup.add(this.grappleFrontJawPivot);
+
+    // Rear animated thumb claw jaw pivot (+Z side)
+    this.grappleRearJawPivot.position.set(0, -0.66, 0.18);
+    [-0.24, 0.24].forEach((tx) => {
+      const tine = new THREE.Mesh(rearClawGeo, materials.darkChassis);
+      tine.position.set(tx, 0, 0);
+      tine.castShadow = true;
+      this.grappleRearJawPivot.add(tine);
+    });
+    const rBrace = new THREE.Mesh(crossBraceGeo, materials.yellowAccent);
+    rBrace.scale.set(0.75, 1, 1);
+    rBrace.position.set(0, -0.52, 0.34);
+    this.grappleRearJawPivot.add(rBrace);
+    grappleGroup.add(this.grappleRearJawPivot);
+
+    // Central clamp actuator cylinder
+    const clampBarrel = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.065, 0.065, 0.44, 12),
+      materials.gunmetalSteel,
+    );
+    clampBarrel.position.set(0, -0.62, 0.0);
+    clampBarrel.rotation.z = Math.PI / 2;
+    this.grappleClampCylRod = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.036, 0.036, 0.62, 10),
+      materials.chromeRod,
+    );
+    this.grappleClampCylRod.position.set(0, -0.68, 0.0);
+    this.grappleClampCylRod.rotation.x = Math.PI / 2;
+    grappleGroup.add(clampBarrel, this.grappleClampCylRod);
+
+    // Default open jaws stance
+    this.grappleFrontJawPivot.rotation.x = -0.52;
+    this.grappleRearJawPivot.rotation.x = 0.52;
+
+    grappleGroup.visible = false;
+    this.bucketVariantGroups.log_grapple = grappleGroup;
+    this.bucketPivot.add(grappleGroup);
+
+    // Anchor centered inside the grapple jaw cradle for log picking & carrying
+    this.grappleGrabAnchor.position.set(0, -1.24, 0.0);
+    this.bucketPivot.add(this.grappleGrabAnchor);
 
     // Dynamic Crushed & Crumbled Dirt Fill Inside Elongated Bucket Cavity (no smooth spheres)
     const dirtGroup = new THREE.Group();
@@ -2078,6 +2442,67 @@ export class ExcavatorModel {
     return { group: dirtGroup, core: dirtCore };
   }
 
+  public setBucketType(type: BucketTypeId): void {
+    (Object.keys(this.bucketVariantGroups) as BucketTypeId[]).forEach((key) => {
+      this.bucketVariantGroups[key].visible = key === type;
+    });
+
+    if (type === 'trenching') {
+      this.dirtMoundGroup.scale.set(0.58, 1, 1);
+      this.bucketTeethAnchor.position.set(0, -1.21, -0.98);
+      this.bucketTeethLeftAnchor.position.set(0.24, -1.19, -0.96);
+      this.bucketTeethRightAnchor.position.set(-0.24, -1.19, -0.96);
+      this.bucketBottomLeftAnchor.position.set(0.26, -1.33, 0.15);
+      this.bucketBottomRightAnchor.position.set(-0.26, -1.33, 0.15);
+    } else if (type === 'grading') {
+      this.dirtMoundGroup.scale.set(1.54, 1, 1);
+      this.bucketTeethAnchor.position.set(0, -1.19, -0.86);
+      this.bucketTeethLeftAnchor.position.set(0.80, -1.18, -0.84);
+      this.bucketTeethRightAnchor.position.set(-0.80, -1.18, -0.84);
+      this.bucketBottomLeftAnchor.position.set(0.78, -1.33, 0.15);
+      this.bucketBottomRightAnchor.position.set(-0.78, -1.33, 0.15);
+    } else if (type === 'rock_heavy') {
+      this.dirtMoundGroup.scale.set(1.14, 1, 1);
+      this.bucketTeethAnchor.position.set(0, -1.22, -1.04);
+      this.bucketTeethLeftAnchor.position.set(0.54, -1.19, -0.96);
+      this.bucketTeethRightAnchor.position.set(-0.54, -1.19, -0.96);
+      this.bucketBottomLeftAnchor.position.set(0.54, -1.33, 0.15);
+      this.bucketBottomRightAnchor.position.set(-0.54, -1.33, 0.15);
+    } else if (type === 'log_grapple') {
+      this.dirtMoundGroup.visible = false;
+      this.bucketTeethAnchor.position.set(0, -1.48, -0.18);
+      this.bucketTeethLeftAnchor.position.set(0.38, -1.42, -0.18);
+      this.bucketTeethRightAnchor.position.set(-0.38, -1.42, -0.18);
+      this.bucketBottomAnchor.position.set(0, -1.52, 0.0);
+      this.bucketBottomLeftAnchor.position.set(0.38, -1.46, 0.16);
+      this.bucketBottomRightAnchor.position.set(-0.38, -1.46, 0.16);
+      this.bucketBackAnchor.position.set(0, -1.36, 0.24);
+      this.bucketDumpAnchor.position.set(0, -1.24, 0.0);
+    } else {
+      this.dirtMoundGroup.scale.set(1.0, 1, 1);
+      this.bucketTeethAnchor.position.set(0, -1.21, -0.94);
+      this.bucketTeethLeftAnchor.position.set(0.46, -1.19, -0.92);
+      this.bucketTeethRightAnchor.position.set(-0.46, -1.19, -0.92);
+      this.bucketBottomAnchor.position.set(0, -1.36, 0.16);
+      this.bucketBottomLeftAnchor.position.set(0.48, -1.33, 0.15);
+      this.bucketBottomRightAnchor.position.set(-0.48, -1.33, 0.15);
+      this.bucketBackAnchor.position.set(0, -0.84, 0.94);
+      this.bucketDumpAnchor.position.set(0, -0.70, -0.24);
+    }
+  }
+
+  public setGrappleCloseRatio(closeRatio: number, holdingLog: boolean): void {
+    const r = THREE.MathUtils.clamp(closeRatio, 0, 1);
+    const closedAngle = holdingLog ? 0.14 : 0.34;
+    const openAngle = -0.62;
+    const fRot = THREE.MathUtils.lerp(openAngle, closedAngle, r);
+    this.grappleFrontJawPivot.rotation.x = fRot;
+    this.grappleRearJawPivot.rotation.x = -fRot;
+    if (this.grappleClampCylRod) {
+      this.grappleClampCylRod.scale.y = 0.65 + (1 - r) * 0.55;
+    }
+  }
+
   public setDirtLoadRatio(ratio: number): void {
     const r = THREE.MathUtils.clamp(ratio, 0, 1);
     if (r <= 0.02) {
@@ -2177,11 +2602,248 @@ export class ExcavatorModel {
     return this.cabInteractiveMeshes;
   }
 
+  private buildDamageVisualOverlays(): void {
+    const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
+      this.ownDamageGeos.push(g);
+      return g;
+    };
+
+    // Anchors on turret for engine overheat smoke & front manifold hydraulic mist/leaks
+    this.engineSmokeAnchor.position.set(-0.45, 1.33, -0.78);
+    this.hydraulicLeakAnchor.position.set(-0.14, 0.48, 0.36);
+    this.turret.add(this.engineSmokeAnchor, this.hydraulicLeakAnchor);
+
+    // 1. Body / Counterweight / Cab / Side Skirt Scrapes & Dents ("lecet & penyok")
+    this.bodyDamageGroup.visible = false;
+    this.turret.add(this.bodyDamageGroup);
+
+    const scratchPlaneGeo = trackGeo(new THREE.PlaneGeometry(0.95, 0.36));
+    const longScratchGeo = trackGeo(new THREE.PlaneGeometry(1.32, 0.32));
+    const dentPlateGeo = trackGeo(new THREE.BoxGeometry(0.56, 0.22, 0.10));
+
+    // Counterweight rear & side corner impact scuffs + crumpled corner brace
+    const cwRearScrape = new THREE.Mesh(longScratchGeo, this.scrapeMat);
+    cwRearScrape.position.set(-0.62, 0.70, -2.59);
+    cwRearScrape.rotation.set(0, Math.PI, -0.09);
+    this.bodyDamageGroup.add(cwRearScrape);
+
+    const cwRightScrape = new THREE.Mesh(scratchPlaneGeo, this.scrapeMat);
+    cwRightScrape.position.set(-1.39, 0.70, -2.02);
+    cwRightScrape.rotation.set(0, -Math.PI / 2, 0.12);
+    this.bodyDamageGroup.add(cwRightScrape);
+
+    const cwLeftScrape = new THREE.Mesh(scratchPlaneGeo, this.scrapeMat);
+    cwLeftScrape.position.set(1.39, 0.72, -1.98);
+    cwLeftScrape.rotation.set(0, Math.PI / 2, -0.10);
+    this.bodyDamageGroup.add(cwLeftScrape);
+
+    const cwDent = new THREE.Mesh(dentPlateGeo, this.dentSteelMat);
+    cwDent.position.set(1.06, 0.44, -2.56);
+    cwDent.rotation.set(0.14, -0.18, 0.16);
+    this.bodyDamageGroup.add(cwDent);
+
+    // Right hydraulic tank & engine bay side door collision scrapes
+    const tankSideScrape = new THREE.Mesh(scratchPlaneGeo, this.scrapeMat);
+    tankSideScrape.position.set(-1.395, 0.62, 0.64);
+    tankSideScrape.rotation.set(0, -Math.PI / 2, 0.08);
+    this.bodyDamageGroup.add(tankSideScrape);
+
+    const tankFrontScrape = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.76, 0.32)), this.scrapeMat);
+    tankFrontScrape.position.set(-0.92, 0.62, 1.24);
+    tankFrontScrape.rotation.z = -0.12;
+    this.bodyDamageGroup.add(tankFrontScrape);
+
+    const engineSideScrape = new THREE.Mesh(longScratchGeo, this.scrapeMat);
+    engineSideScrape.position.set(-1.365, 0.70, -0.66);
+    engineSideScrape.rotation.set(0, -Math.PI / 2, -0.07);
+    this.bodyDamageGroup.add(engineSideScrape);
+
+    // Cab side door & front corner dent/scuff (cabGroup at (0.80, 0.24, 0.28))
+    const cabSideScrape = new THREE.Mesh(scratchPlaneGeo, this.scrapeMat);
+    cabSideScrape.position.set(1.33, 0.66, 0.32);
+    cabSideScrape.rotation.set(0, Math.PI / 2, 0.11);
+    this.bodyDamageGroup.add(cabSideScrape);
+
+    const cabSkirtDent = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.12, 0.20, 0.68)), this.dentSteelMat);
+    cabSkirtDent.position.set(1.31, 0.42, 0.76);
+    cabSkirtDent.rotation.set(0.08, 0.14, -0.18);
+    this.cabRightSkirtDentMesh = cabSkirtDent;
+    this.bodyDamageGroup.add(cabSkirtDent);
+
+    // 2. Engine Overheat Soot & Scorch Stains (Mesin)
+    this.engineDamageGroup.visible = false;
+    this.turret.add(this.engineDamageGroup);
+
+    const hoodSoot = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(1.24, 1.38)), this.engineSootMat);
+    hoodSoot.rotation.x = -Math.PI / 2;
+    hoodSoot.position.set(-0.45, 1.312, -0.78);
+    this.engineDamageGroup.add(hoodSoot);
+
+    const louverSootR = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(1.42, 0.68)), this.engineSootMat);
+    louverSootR.rotation.y = -Math.PI / 2;
+    louverSootR.position.set(-1.368, 0.74, -0.68);
+    this.engineDamageGroup.add(louverSootR);
+
+    const louverSootL = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(1.02, 0.64)), this.engineSootMat);
+    louverSootL.rotation.y = Math.PI / 2;
+    louverSootL.position.set(1.392, 0.72, -0.25);
+    this.engineDamageGroup.add(louverSootL);
+
+    const exhaustSootBand = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.112, 0.116, 0.46, 14)),
+      this.engineSootMat,
+    );
+    exhaustSootBand.position.set(-0.68, 1.72, -1.18);
+    this.engineDamageGroup.add(exhaustSootBand);
+
+    // 3. Hydraulic Oil Leak Wet Streaks on Valve Block & Cylinder Seals (Hidrolik)
+    this.hydraulicDamageGroup.visible = false;
+    this.turret.add(this.hydraulicDamageGroup);
+
+    const valveOilPuddle = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.76, 0.62)), this.hydraulicOilMat);
+    valveOilPuddle.rotation.x = -Math.PI / 2;
+    valveOilPuddle.position.set(-0.14, 0.255, 0.34);
+    this.hydraulicDamageGroup.add(valveOilPuddle);
+
+    const valveLeakCoat = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.58, 0.23, 0.42)), this.hydraulicOilMat);
+    valveLeakCoat.position.set(-0.14, 0.365, 0.24);
+    this.hydraulicDamageGroup.add(valveLeakCoat);
+
+    // Oil leak collars around boom, stick & bucket cylinder gland seals
+    const cylLeakGeo = trackGeo(new THREE.CylinderGeometry(0.138, 0.146, 0.56, 14).rotateX(Math.PI / 2));
+    [
+      { parent: this.boomCylLeftBarrel, z: 1.62, scale: 1.0 },
+      { parent: this.boomCylRightBarrel, z: 1.62, scale: 1.0 },
+      { parent: this.stickCylBarrel, z: 1.88, scale: 0.90 },
+      { parent: this.bucketCylBarrel, z: 1.54, scale: 0.76 },
+    ].forEach((entry) => {
+      const m = new THREE.Mesh(cylLeakGeo, this.hydraulicOilMat);
+      m.position.set(0, 0, entry.z);
+      m.scale.setScalar(entry.scale);
+      m.visible = false;
+      entry.parent.add(m);
+      this.bucketDamageGroups.push(m as unknown as THREE.Group); // tracked via hydraulicDamageGroup sync below? Better keep separate list!
+      m.userData.isHydraulicLeak = true;
+    });
+
+    // Stick nose oil drip streak
+    const stickDrip = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.28, 1.25)), this.hydraulicOilMat);
+    stickDrip.position.set(0, -1.85, 0.22);
+    stickDrip.userData.isHydraulicLeak = true;
+    stickDrip.visible = false;
+    this.stickPivot.add(stickDrip);
+    this.bucketDamageGroups.push(stickDrip as unknown as THREE.Group);
+
+    // 4. Bucket / Teeth Wear & Bare-Metal Cheek Scuffs (Gigi Sekop)
+    const addBucketWear = (grp: THREE.Group, widthM: number, isGrapple = false) => {
+      const wearGrp = new THREE.Group();
+      wearGrp.visible = false;
+      if (isGrapple) {
+        [-0.36, 0.36].forEach((jx) => {
+          const tipWear = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.13, 0.32, 0.20)), this.bucketWearMat);
+          tipWear.position.set(jx, -0.76, -0.34);
+          wearGrp.add(tipWear);
+        });
+      } else {
+        const edgeWear = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(widthM + 0.04, 0.10, 0.26)),
+          this.bucketWearMat,
+        );
+        edgeWear.position.set(0, -1.16, -0.78);
+        edgeWear.rotation.x = -0.22;
+        wearGrp.add(edgeWear);
+
+        const bellyWear = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(widthM * 0.85, 0.05, 0.72)),
+          this.bucketWearMat,
+        );
+        bellyWear.position.set(0, -1.27, -0.18);
+        wearGrp.add(bellyWear);
+
+        [-widthM * 0.51, widthM * 0.51].forEach((sx) => {
+          const cheekWear = new THREE.Mesh(
+            trackGeo(new THREE.PlaneGeometry(0.68, 0.42)),
+            this.bucketWearMat,
+          );
+          cheekWear.position.set(sx, -0.96, -0.25);
+          cheekWear.rotation.y = sx > 0 ? Math.PI / 2 : -Math.PI / 2;
+          wearGrp.add(cheekWear);
+        });
+      }
+      grp.add(wearGrp);
+      wearGrp.userData.isBucketWear = true;
+      this.bucketDamageGroups.push(wearGrp);
+    };
+
+    addBucketWear(this.bucketVariantGroups.standard, 1.08);
+    addBucketWear(this.bucketVariantGroups.trenching, 0.62);
+    addBucketWear(this.bucketVariantGroups.grading, 1.72);
+    addBucketWear(this.bucketVariantGroups.rock_heavy, 1.24);
+    addBucketWear(this.bucketVariantGroups.log_grapple, 0.92, true);
+  }
+
+  public setDamageVisuals(
+    engineWearPct: number,
+    hydraulicWearPct: number,
+    teethWearPct: number,
+    bodyImpactSeverity: number,
+  ): void {
+    const eDmg = THREE.MathUtils.clamp((85 - engineWearPct) / 65, 0, 1);
+    const hDmg = THREE.MathUtils.clamp((85 - hydraulicWearPct) / 65, 0, 1);
+    const tDmg = THREE.MathUtils.clamp((85 - teethWearPct) / 65, 0, 1);
+    const impact = THREE.MathUtils.clamp(bodyImpactSeverity, 0, 1);
+    const bodyDmg = Math.max(impact, Math.max(eDmg, hDmg) * 0.55);
+
+    const sig = `${Math.round(bodyDmg * 25)}_${Math.round(eDmg * 25)}_${Math.round(hDmg * 25)}_${Math.round(tDmg * 25)}`;
+    if (sig === this.lastDamageSig) return;
+    this.lastDamageSig = sig;
+
+    const showBody = bodyDmg > 0.04;
+    this.bodyDamageGroup.visible = showBody;
+    this.scrapeMat.opacity = bodyDmg * 0.88;
+    this.dentSteelMat.opacity = Math.min(1, bodyDmg * 1.15);
+
+    if (this.rearBumperMesh) {
+      this.rearBumperMesh.rotation.z = bodyDmg > 0.15 ? -0.055 * bodyDmg : 0;
+      this.rearBumperMesh.rotation.y = bodyDmg > 0.25 ? 0.035 * bodyDmg : 0;
+      this.rearBumperMesh.position.z = -2.59 + bodyDmg * 0.045;
+    }
+    if (this.cabRightSkirtDentMesh) {
+      this.cabRightSkirtDentMesh.visible = bodyDmg > 0.18;
+    }
+
+    const showEngine = eDmg > 0.05;
+    this.engineDamageGroup.visible = showEngine;
+    this.engineSootMat.opacity = eDmg * 0.86;
+    if (this.topEngineHoodMesh) {
+      this.topEngineHoodMesh.rotation.z = eDmg > 0.35 ? (eDmg - 0.35) * 0.09 : 0;
+      this.topEngineHoodMesh.position.y = 1.22 + (eDmg > 0.35 ? (eDmg - 0.35) * 0.04 : 0);
+    }
+
+    const showHydraulic = hDmg > 0.05;
+    this.hydraulicDamageGroup.visible = showHydraulic;
+    this.hydraulicOilMat.opacity = hDmg * 0.85;
+
+    const showTeeth = tDmg > 0.05;
+    this.bucketWearMat.opacity = tDmg * 0.78;
+
+    for (let i = 0; i < this.bucketDamageGroups.length; i++) {
+      const obj = this.bucketDamageGroups[i];
+      if (obj.userData.isHydraulicLeak) {
+        obj.visible = showHydraulic;
+      } else if (obj.userData.isBucketWear) {
+        obj.visible = showTeeth;
+      }
+    }
+  }
+
   public dispose(): void {
     this.doorSwitchLedMat.dispose();
     this.lightsSwitchLedMat.dispose();
     this.wiperSwitchLedMat.dispose();
     this.starterLedMat.dispose();
+    this.ownDamageGeos.forEach((g) => g.dispose());
+    this.ownDamageMats.forEach((m) => m.dispose());
   }
 
   public scrollTracks(leftDelta: number, rightDelta: number): void {

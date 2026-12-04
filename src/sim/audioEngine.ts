@@ -32,6 +32,7 @@ export class ExcavatorAudioEngine {
   private hydroGain: GainNode | null = null;
   private digFilter: BiquadFilterNode | null = null;
   private digGain: GainNode | null = null;
+  private sharedNoiseBuffer: AudioBuffer | null = null;
 
   private beepTimer = 0;
   private muted = false;
@@ -149,6 +150,7 @@ export class ExcavatorAudioEngine {
       for (let i = 0; i < bufferSize; i++) {
         output[i] = Math.random() * 2 - 1;
       }
+      this.sharedNoiseBuffer = noiseBuffer;
 
       const hydroNoise = ctx.createBufferSource();
       hydroNoise.buffer = noiseBuffer;
@@ -441,11 +443,152 @@ export class ExcavatorAudioEngine {
     osc.stop(t + 0.24);
   }
 
+  public triggerImpactSound(
+    intensity = 0.7,
+    kind: 'metal' | 'wood' | 'stone' | 'worker' | 'rollover' = 'metal',
+  ): void {
+    if (this.muted) return;
+    if (!this.initialized) {
+      this.init();
+    }
+    if (!this.ctx || !this.masterGain) return;
+    if (this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
+    const t = this.ctx.currentTime;
+    const clamped = Math.max(0.28, Math.min(1.3, intensity));
+
+    if (kind === 'worker') {
+      const thud = this.ctx.createOscillator();
+      const thudGain = this.ctx.createGain();
+      thud.type = 'sine';
+      thud.frequency.setValueAtTime(115, t);
+      thud.frequency.exponentialRampToValueAtTime(34, t + 0.19);
+      thudGain.gain.setValueAtTime(0.32, t);
+      thudGain.gain.exponentialRampToValueAtTime(0.001, t + 0.23);
+      thud.connect(thudGain);
+      thudGain.connect(this.masterGain);
+      thud.start(t);
+      thud.stop(t + 0.25);
+
+      for (let i = 0; i < 2; i++) {
+        const at = t + i * 0.22;
+        const siren = this.ctx.createOscillator();
+        const sGain = this.ctx.createGain();
+        siren.type = 'sawtooth';
+        siren.frequency.setValueAtTime(680 - i * 110, at);
+        sGain.gain.setValueAtTime(0.001, at);
+        sGain.gain.linearRampToValueAtTime(0.14, at + 0.02);
+        sGain.gain.exponentialRampToValueAtTime(0.001, at + 0.18);
+        siren.connect(sGain);
+        sGain.connect(this.masterGain);
+        siren.start(at);
+        siren.stop(at + 0.2);
+      }
+      return;
+    }
+
+    if (kind === 'wood') {
+      const thud = this.ctx.createOscillator();
+      const thudGain = this.ctx.createGain();
+      thud.type = 'triangle';
+      thud.frequency.setValueAtTime(185, t);
+      thud.frequency.exponentialRampToValueAtTime(46, t + 0.18);
+      thudGain.gain.setValueAtTime(0.36 * clamped, t);
+      thudGain.gain.exponentialRampToValueAtTime(0.001, t + 0.21);
+      thud.connect(thudGain);
+      thudGain.connect(this.masterGain);
+      thud.start(t);
+      thud.stop(t + 0.23);
+
+      if (this.sharedNoiseBuffer) {
+        const crackSrc = this.ctx.createBufferSource();
+        crackSrc.buffer = this.sharedNoiseBuffer;
+        const crackFilter = this.ctx.createBiquadFilter();
+        crackFilter.type = 'bandpass';
+        crackFilter.frequency.setValueAtTime(840, t);
+        crackFilter.Q.value = 1.6;
+        const crackGain = this.ctx.createGain();
+        crackGain.gain.setValueAtTime(0.28 * clamped, t);
+        crackGain.gain.exponentialRampToValueAtTime(0.001, t + 0.13);
+        crackSrc.connect(crackFilter);
+        crackFilter.connect(crackGain);
+        crackGain.connect(this.masterGain);
+        crackSrc.start(t, Math.random() * 0.8, 0.14);
+      }
+      return;
+    }
+
+    const isRollover = kind === 'rollover';
+    const isStone = kind === 'stone';
+    const durScale = isRollover ? 2.1 : 1.0;
+
+    // 1. Heavy Chassis / Rock Impact Thud
+    const bass = this.ctx.createOscillator();
+    const bassGain = this.ctx.createGain();
+    bass.type = isStone ? 'triangle' : 'sawtooth';
+    bass.frequency.setValueAtTime(isRollover ? 96 : isStone ? 112 : 148, t);
+    bass.frequency.exponentialRampToValueAtTime(isStone ? 26 : 32, t + 0.24 * durScale);
+    bassGain.gain.setValueAtTime((isRollover ? 0.52 : 0.40) * clamped, t);
+    bassGain.gain.exponentialRampToValueAtTime(0.001, t + 0.27 * durScale);
+    bass.connect(bassGain);
+    bassGain.connect(this.masterGain);
+    bass.start(t);
+    bass.stop(t + 0.29 * durScale);
+
+    // 2. Resonant Steel Clang Harmonics (unmistakable metallic crash vs dull stone strike)
+    const clangPitch = (isRollover ? 265 : isStone ? 225 : 355) * (0.94 + Math.random() * 0.12);
+    const clang = this.ctx.createOscillator();
+    const clangGain = this.ctx.createGain();
+    clang.type = isStone ? 'triangle' : 'square';
+    clang.frequency.setValueAtTime(clangPitch, t);
+    clang.frequency.exponentialRampToValueAtTime(clangPitch * 0.42, t + 0.18 * durScale);
+    clangGain.gain.setValueAtTime((isStone ? 0.11 : 0.18) * clamped, t);
+    clangGain.gain.exponentialRampToValueAtTime(0.001, t + 0.20 * durScale);
+    clang.connect(clangGain);
+    clangGain.connect(this.masterGain);
+    clang.start(t);
+    clang.stop(t + 0.22 * durScale);
+
+    if (!isStone) {
+      const ring = this.ctx.createOscillator();
+      const ringGain = this.ctx.createGain();
+      ring.type = 'triangle';
+      ring.frequency.setValueAtTime(clangPitch * 1.94, t);
+      ring.frequency.exponentialRampToValueAtTime(clangPitch * 0.92, t + 0.16 * durScale);
+      ringGain.gain.setValueAtTime(0.14 * clamped, t);
+      ringGain.gain.exponentialRampToValueAtTime(0.001, t + 0.18 * durScale);
+      ring.connect(ringGain);
+      ringGain.connect(this.masterGain);
+      ring.start(t);
+      ring.stop(t + 0.20 * durScale);
+    }
+
+    // 3. Sharp Crunch / Debris Impact Noise Transient (cuts cleanly above diesel engine rumble)
+    if (this.sharedNoiseBuffer) {
+      const crunchSrc = this.ctx.createBufferSource();
+      crunchSrc.buffer = this.sharedNoiseBuffer;
+      const crunchFilter = this.ctx.createBiquadFilter();
+      crunchFilter.type = 'bandpass';
+      crunchFilter.frequency.setValueAtTime(isStone ? 490 : isRollover ? 720 : 1120, t);
+      crunchFilter.frequency.exponentialRampToValueAtTime(isStone ? 220 : 380, t + 0.18 * durScale);
+      crunchFilter.Q.value = isStone ? 1.1 : 1.4;
+      const crunchGain = this.ctx.createGain();
+      crunchGain.gain.setValueAtTime((isRollover ? 0.46 : isStone ? 0.42 : 0.36) * clamped, t);
+      crunchGain.gain.exponentialRampToValueAtTime(0.001, t + 0.19 * durScale);
+      crunchSrc.connect(crunchFilter);
+      crunchFilter.connect(crunchGain);
+      crunchGain.connect(this.masterGain);
+      crunchSrc.start(t, Math.random() * 0.8, 0.21 * durScale);
+    }
+  }
+
   public dispose(): void {
     if (this.ctx) {
       this.ctx.close().catch(() => {});
       this.ctx = null;
     }
+    this.sharedNoiseBuffer = null;
     this.initialized = false;
   }
 }

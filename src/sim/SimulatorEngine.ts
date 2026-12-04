@@ -2,23 +2,36 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
+  BUCKET_TYPES,
+  BucketTypeId,
   CameraMode,
+  DIESEL_PRICE_PER_LITER_RP,
   EngineState,
+  formatRupiah,
   HydraulicInputState,
   HydraulicSpeedMode,
-  MissionId,
-  MISSIONS,
+  MachineUpgrades,
+  SPAREPART_SHOP_ITEMS,
+  TIP_RESCUE_COST_RP,
   TelemetrySnapshot,
   TimeOfDay,
   TruckHaulState,
+  UPGRADE_SPECS,
+  UpgradeKey,
   VehicleControlMode,
+  WORKER_FINE_RP,
+  WORK_CONTRACTS,
+  WorkContract,
 } from '../types/simulator';
 import { createMaterialLibrary, MaterialLibrary } from './materials';
 import { DynamicTerrain } from './terrainPhysics';
 import { ExcavatorModel } from './excavatorModel';
-import { QuarryEnvironment } from './environmentProps';
+import { ObstacleHitKind, QuarryEnvironment } from './environmentProps';
 import { ExcavatorAudioEngine } from './audioEngine';
 import { BucketDustSystem } from './dustParticles';
+import { FleetBlockerContext } from './projectVehicles';
+import { createObb2D, Mtv2D, Obb2D, pointHitsObb3D, setObb2D, solveObbOverlap2D } from './vehicleCollision';
+import { ExcavatorTrackMarks } from './trackMarks';
 
 // Pre-allocated math helpers (Zero GC in render loop)
 const _teethPos = new THREE.Vector3();
@@ -31,6 +44,9 @@ const _bellyLeftPos = new THREE.Vector3();
 const _bellyRightPos = new THREE.Vector3();
 const _backPos = new THREE.Vector3();
 const _dumpPos = new THREE.Vector3();
+const _grapplePos = new THREE.Vector3();
+const _exhaustTipPos = new THREE.Vector3();
+const _exhaustDir = new THREE.Vector3();
 const _excPos = new THREE.Vector3();
 const _camTargetPos = new THREE.Vector3();
 const _camLookTarget = new THREE.Vector3();
@@ -53,9 +69,19 @@ const _pointerNdc = new THREE.Vector2();
 const _truckFwd = new THREE.Vector3();
 const _truckRight = new THREE.Vector3();
 const _truckQuat = new THREE.Quaternion();
+const _excChassisObb = createObb2D();
+const _excTurretObb = createObb2D();
+const _truckObb = createObb2D();
+const _truckProbeObb = createObb2D();
+const _vehObb = createObb2D();
+const _officeObb = createObb2D();
+const _mtv: Mtv2D = { x: 0, z: 0 };
+const _armPoints: THREE.Vector3[] = Array.from({ length: 13 }, () => new THREE.Vector3());
 
-const BUCKET_CAPACITY_M3 = 1.85;
-const TRUCK_TARGET_M3 = 8.0;
+setObb2D(_officeObb, -24, -4, 0.35, 3.25, -1.55, 1.55);
+
+const CAREER_STORAGE_KEY = 'terraforge_ex320_career_v1';
+const TANK_CAPACITIES_L = [180, 230, 280, 340];
 
 const TRUCK_HAUL_WAYPOINTS: [number, number][] = [
   [12.5, -6.5],
@@ -84,6 +110,7 @@ export class SimulatorEngine {
   private readonly excavator: ExcavatorModel;
   private readonly environment: QuarryEnvironment;
   private readonly dustSystem: BucketDustSystem;
+  private readonly trackMarks: ExcavatorTrackMarks;
   public readonly audio: ExcavatorAudioEngine;
 
   // Lighting & Sky
@@ -94,6 +121,8 @@ export class SimulatorEngine {
   private readonly skyUniforms: {
     topColor: { value: THREE.Color };
     bottomColor: { value: THREE.Color };
+    cloudColor: { value: THREE.Color };
+    uTime: { value: number };
   };
 
   // Simulation state
@@ -128,16 +157,18 @@ export class SimulatorEngine {
   // Soil payload & mission metrics
   private bucketLoadM3 = 0;
   private totalExcavatedM3 = 0;
+  private goldOreMinedM3 = 0;
   private truckLoadedM3 = 0;
   private dumpAccumulator = 0;
   private digResistance = 0;
   private digSoundIntensity = 0;
-  private currentSoilType = 'Tanah Lapisan Atas (Loam)';
+  private currentSoilType = 'Tanah Merah Gembur';
   private hasPrevTeeth = false;
   private hasPrevBelly = false;
   private prevBucketOnGround = false;
   private dustDigAccum = 0;
   private dustScrapeAccum = 0;
+  private exhaustSmokeAccum = 0;
   private contactMaxDepth = 0;
   private contactWorstR = 3.0;
   private contactWorstLeverJack = 7.0;
@@ -167,9 +198,44 @@ export class SimulatorEngine {
   // Mode settings
   private cameraMode: CameraMode = 'chase';
   private speedMode: HydraulicSpeedMode = 'standard';
-  private activeMission: MissionId = 'sandbox';
   private timeOfDay: TimeOfDay = 'daylight';
   private cameraTransitionAlpha = 0;
+
+  // Economy, Consumables, Sparepart Condition, Machine Upgrades & Work Contracts
+  private moneyRp = 350000;
+  private upgrades: MachineUpgrades = {
+    engineLevel: 1,
+    hydraulicLevel: 1,
+    bucketLevel: 1,
+    tankLevel: 1,
+  };
+  private fuelLiters = 155;
+  private engineWearPct = 95;
+  private hydraulicWearPct = 96;
+  private teethWearPct = 94;
+  private activeContractId = WORK_CONTRACTS[0].id;
+  private contractsCompletedCount = 0;
+  private equippedBucketType: BucketTypeId = 'standard';
+  private unlockedBucketTypes: BucketTypeId[] = ['standard', 'log_grapple'];
+  private grappleClosed = false;
+  private grappleAnimRatio = 0;
+  private contractStartGoldM3 = 0;
+  private contractStartLoads = 0;
+  private contractStartLogsDelivered = 0;
+  private contractStartPalmsFelled = 0;
+  private contractStartPalmsProcessed = 0;
+  private lastNoticeText = '';
+  private noticeTimer = 0;
+  private isTippedOver = false;
+  private tipSide = 1;
+  private rollAnimAngle = 0;
+  private collisionDamageCooldown = 0;
+  private collisionSoundCooldown = 0;
+  private recentDamagedParts: ('engine' | 'hydraulic' | 'teeth')[] = [];
+  private recentDamageTimer = 0;
+  private lastExcMoveSpeed = 0;
+  private lastArmStrikeSpeed = 0;
+  private contractTruckProgressM3 = 0;
 
   // Interactive Cab Camera Free-Look & Cab Mechanisms State
   private engineState: EngineState = 'off';
@@ -265,13 +331,15 @@ export class SimulatorEngine {
     pmremGenerator.dispose();
 
     this.skyUniforms = {
-      topColor: { value: new THREE.Color(0x3b78b8) },
-      bottomColor: { value: new THREE.Color(0xc9dae6) },
+      topColor: { value: new THREE.Color(0x2d73ba) },
+      bottomColor: { value: new THREE.Color(0xd2e4ef) },
+      cloudColor: { value: new THREE.Color(0xf8fbff) },
+      uTime: { value: 0 },
     };
-    this.scene.background = new THREE.Color(0xc9dae6);
-    this.scene.fog = new THREE.FogExp2(0xc9dae6, 0.0042);
+    this.scene.background = new THREE.Color(0xd2e4ef);
+    this.scene.fog = new THREE.FogExp2(0xd2e4ef, 0.0022);
 
-    const skyGeo = new THREE.SphereGeometry(420, 24, 16);
+    const skyGeo = new THREE.SphereGeometry(760, 24, 16);
     const skyMat = new THREE.ShaderMaterial({
       uniforms: this.skyUniforms,
       side: THREE.BackSide,
@@ -287,11 +355,47 @@ export class SimulatorEngine {
       fragmentShader: `
         uniform vec3 topColor;
         uniform vec3 bottomColor;
+        uniform vec3 cloudColor;
+        uniform float uTime;
         varying vec3 vWorldPosition;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(123.34, 456.21));
+          p += dot(p, p + 45.32);
+          return fract(p.x * p.y);
+        }
+        float vnoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float a = hash21(i);
+          float b = hash21(i + vec2(1.0, 0.0));
+          float c = hash21(i + vec2(0.0, 1.0));
+          float d = hash21(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+        float fbm(vec2 p) {
+          float v = 0.0;
+          v += 0.55 * vnoise(p);
+          v += 0.28 * vnoise(p * 2.1 + 3.1);
+          v += 0.17 * vnoise(p * 4.3 + 7.4);
+          return v;
+        }
+
         void main() {
-          float h = normalize(vWorldPosition).y;
-          float t = pow(max(h, 0.0), 0.55);
-          gl_FragColor = vec4(mix(bottomColor, topColor, t), 1.0);
+          vec3 dir = normalize(vWorldPosition);
+          float h = dir.y;
+          float t = pow(max(h, 0.0), 0.52);
+          vec3 sky = mix(bottomColor, topColor, t);
+
+          if (h > 0.04) {
+            vec2 cloudUv = dir.xz / (h + 0.24) * 1.15 + vec2(uTime * 0.012, uTime * 0.006);
+            float n = fbm(cloudUv);
+            float cloudMask = smoothstep(0.54, 0.78, n) * smoothstep(0.04, 0.26, h) * (1.0 - smoothstep(0.68, 0.98, h));
+            sky = mix(sky, cloudColor, cloudMask * 0.72);
+          }
+
+          gl_FragColor = vec4(sky, 1.0);
         }
       `,
     });
@@ -325,7 +429,7 @@ export class SimulatorEngine {
 
     // 5. Camera & OrbitControls
     const aspect = (container.clientWidth || window.innerWidth) / (container.clientHeight || window.innerHeight);
-    this.camera = new THREE.PerspectiveCamera(50, aspect, 0.08, 650);
+    this.camera = new THREE.PerspectiveCamera(50, aspect, 0.08, 1100);
     this.camera.position.set(-12.2, 7.2, -13.2);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
@@ -337,7 +441,7 @@ export class SimulatorEngine {
       TWO: THREE.TOUCH.DOLLY_ROTATE,
     };
     this.controls.minDistance = 4.5;
-    this.controls.maxDistance = 85;
+    this.controls.maxDistance = 125;
     this.controls.maxPolarAngle = Math.PI * 0.48;
     this.controls.target.set(0, 2.0, 0);
 
@@ -365,6 +469,9 @@ export class SimulatorEngine {
       this.camera.fov,
     );
 
+    this.trackMarks = new ExcavatorTrackMarks(this.materials);
+    this.scene.add(this.trackMarks.mesh);
+
     this.audio = new ExcavatorAudioEngine();
 
     // Snap excavator and dump truck to initial ground heights & initialize neutral operator IK pose
@@ -378,6 +485,8 @@ export class SimulatorEngine {
     this.environment.dumpTruckGroup.position.set(this.truckX, this.truckY, this.truckZ);
     this.environment.dumpTruckGroup.rotation.set(0, this.truckYaw, 0);
 
+    this.loadCareerState();
+    this.excavator.setBucketType(this.equippedBucketType);
     this.applyTimeOfDay('daylight');
 
     // Pre-warm shaders on GPU
@@ -391,6 +500,7 @@ export class SimulatorEngine {
     this.renderer.domElement.addEventListener('pointerup', this.handleCabPointerUp);
     this.renderer.domElement.addEventListener('pointercancel', this.handleCabPointerUp);
     this.renderer.domElement.addEventListener('wheel', this.handleCabWheel, { passive: false });
+    this.emitTelemetry();
     this.scheduleNextFrame();
   }
 
@@ -586,9 +696,421 @@ export class SimulatorEngine {
     this.speedMode = mode;
   }
 
-  public setMission(id: MissionId): void {
-    this.activeMission = id;
+  private getActiveContract(): WorkContract {
+    return WORK_CONTRACTS.find((c) => c.id === this.activeContractId) ?? WORK_CONTRACTS[0];
+  }
+
+  private getBucketCapacityM3(): number {
+    const baseCap = 1.85 + (this.upgrades.bucketLevel - 1) * 0.5;
+    return baseCap * BUCKET_TYPES[this.equippedBucketType].capacityMult;
+  }
+
+  private getTruckTargetM3(): number {
+    return 8.0 + (this.upgrades.tankLevel - 1) * 1.5;
+  }
+
+  private getFuelCapacityLiters(): number {
+    return TANK_CAPACITIES_L[THREE.MathUtils.clamp(this.upgrades.tankLevel - 1, 0, 3)];
+  }
+
+  private getTruckMaxSpeed(): number {
+    return 9.5 + (this.upgrades.tankLevel - 1) * 0.9;
+  }
+
+  private getEnginePowerMult(): number {
+    const tierBoost = 1 + (this.upgrades.engineLevel - 1) * 0.12;
+    const wearFactor = 0.65 + 0.35 * (this.engineWearPct / 100);
+    return tierBoost * wearFactor;
+  }
+
+  private getHydraulicSpeedMult(): number {
+    const tierBoost = 1 + (this.upgrades.hydraulicLevel - 1) * 0.14;
+    const wearFactor = 0.64 + 0.36 * (this.hydraulicWearPct / 100);
+    return tierBoost * wearFactor;
+  }
+
+  private getDigCutPowerMult(): number {
+    const tierBoost = 1 + (this.upgrades.engineLevel - 1) * 0.12;
+    const teethFactor = 0.65 + 0.35 * (this.teethWearPct / 100);
+    return tierBoost * teethFactor * BUCKET_TYPES[this.equippedBucketType].cutPowerMult;
+  }
+
+  private setNotice(text: string, durationSec = 5.0): void {
+    this.lastNoticeText = text;
+    this.noticeTimer = durationSec;
+  }
+
+  private loadCareerState(): void {
+    try {
+      const raw = localStorage.getItem(CAREER_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Partial<{
+        moneyRp: number;
+        upgrades: Partial<MachineUpgrades>;
+        fuelLiters: number;
+        engineWearPct: number;
+        hydraulicWearPct: number;
+        teethWearPct: number;
+        activeContractId: string;
+        contractsCompletedCount: number;
+        equippedBucketType: BucketTypeId;
+        unlockedBucketTypes: BucketTypeId[];
+      }>;
+      if (typeof parsed.moneyRp === 'number' && Number.isFinite(parsed.moneyRp)) {
+        this.moneyRp = Math.max(0, Math.round(parsed.moneyRp));
+      }
+      if (parsed.upgrades) {
+        this.upgrades = {
+          engineLevel: THREE.MathUtils.clamp(Math.round(parsed.upgrades.engineLevel ?? 1), 1, 4),
+          hydraulicLevel: THREE.MathUtils.clamp(Math.round(parsed.upgrades.hydraulicLevel ?? 1), 1, 4),
+          bucketLevel: THREE.MathUtils.clamp(Math.round(parsed.upgrades.bucketLevel ?? 1), 1, 4),
+          tankLevel: THREE.MathUtils.clamp(Math.round(parsed.upgrades.tankLevel ?? 1), 1, 4),
+        };
+      }
+      const maxFuel = this.getFuelCapacityLiters();
+      if (typeof parsed.fuelLiters === 'number' && Number.isFinite(parsed.fuelLiters)) {
+        this.fuelLiters = THREE.MathUtils.clamp(parsed.fuelLiters, 0, maxFuel);
+      }
+      if (typeof parsed.engineWearPct === 'number') {
+        this.engineWearPct = THREE.MathUtils.clamp(parsed.engineWearPct, 0, 100);
+      }
+      if (typeof parsed.hydraulicWearPct === 'number') {
+        this.hydraulicWearPct = THREE.MathUtils.clamp(parsed.hydraulicWearPct, 0, 100);
+      }
+      if (typeof parsed.teethWearPct === 'number') {
+        this.teethWearPct = THREE.MathUtils.clamp(parsed.teethWearPct, 0, 100);
+      }
+      if (
+        typeof parsed.activeContractId === 'string' &&
+        WORK_CONTRACTS.some((c) => c.id === parsed.activeContractId)
+      ) {
+        this.activeContractId = parsed.activeContractId;
+      }
+      if (typeof parsed.contractsCompletedCount === 'number' && parsed.contractsCompletedCount >= 0) {
+        this.contractsCompletedCount = Math.round(parsed.contractsCompletedCount);
+      }
+      if (Array.isArray(parsed.unlockedBucketTypes)) {
+        const valid = parsed.unlockedBucketTypes.filter((id): id is BucketTypeId => id in BUCKET_TYPES);
+        this.unlockedBucketTypes = Array.from(new Set<BucketTypeId>(['standard', 'log_grapple', ...valid]));
+      }
+      if (
+        parsed.equippedBucketType &&
+        parsed.equippedBucketType in BUCKET_TYPES &&
+        this.unlockedBucketTypes.includes(parsed.equippedBucketType)
+      ) {
+        this.equippedBucketType = parsed.equippedBucketType;
+      }
+    } catch {
+      // Ignore storage errors cleanly
+    }
+  }
+
+  private saveCareerState(): void {
+    try {
+      localStorage.setItem(
+        CAREER_STORAGE_KEY,
+        JSON.stringify({
+          moneyRp: this.moneyRp,
+          upgrades: this.upgrades,
+          fuelLiters: Number(this.fuelLiters.toFixed(1)),
+          engineWearPct: Number(this.engineWearPct.toFixed(1)),
+          hydraulicWearPct: Number(this.hydraulicWearPct.toFixed(1)),
+          teethWearPct: Number(this.teethWearPct.toFixed(1)),
+          activeContractId: this.activeContractId,
+          contractsCompletedCount: this.contractsCompletedCount,
+          equippedBucketType: this.equippedBucketType,
+          unlockedBucketTypes: this.unlockedBucketTypes,
+        }),
+      );
+    } catch {
+      // Ignore storage quota/security errors
+    }
+  }
+
+  public selectContract(contractId: string, teleport = true): void {
+    const next = WORK_CONTRACTS.find((c) => c.id === contractId) ?? WORK_CONTRACTS[0];
+    this.activeContractId = next.id;
+    this.terrain.prepareJobZone(next.kind);
+    this.environment.syncAllGravel(this.terrain);
+
+    const isLogging = next.kind === 'logging_haul' || next.kind === 'logging_bulk';
+    if (isLogging) {
+      if (this.equippedBucketType !== 'log_grapple') {
+        this.equippedBucketType = 'log_grapple';
+        this.excavator.setBucketType('log_grapple');
+        this.bucketLoadM3 = 0;
+        this.excavator.setDirtLoadRatio(0);
+      }
+      this.environment.timberLogging.respawnLogsAndTruck(this.terrain);
+      this.grappleClosed = false;
+      this.grappleAnimRatio = 0;
+      this.excavator.setGrappleCloseRatio(0, false);
+    } else if (this.equippedBucketType === 'log_grapple') {
+      this.environment.timberLogging.releaseHeldLog();
+      this.equippedBucketType = 'standard';
+      this.excavator.setBucketType('standard');
+      this.grappleClosed = false;
+      this.grappleAnimRatio = 0;
+      this.excavator.setGrappleCloseRatio(0, false);
+    }
+
+    const isPalm = next.kind === 'palm_fell' || next.kind === 'palm_process';
+    if (isPalm) {
+      this.environment.palmPlantation.resetAll();
+    }
+
+    const palmCounts = this.environment.palmPlantation.getProgressCounts();
+    this.contractStartGoldM3 = this.goldOreMinedM3;
+    this.contractStartLoads = this.truckDeliveredLoads;
+    this.contractStartLogsDelivered = this.environment.timberLogging.getTotalLogsDelivered();
+    this.contractStartPalmsFelled = palmCounts.felledOrMore;
+    this.contractStartPalmsProcessed = palmCounts.mulched;
+    this.contractTruckProgressM3 = 0;
+    if (teleport) {
+      this.teleportToActiveContract();
+    }
+    this.setNotice(`Tugas aktif: ${next.title} (Upah ${formatRupiah(next.rewardRp)})`);
+    this.saveCareerState();
     this.emitTelemetry();
+  }
+
+  public claimContractReward(): boolean {
+    const contract = this.getActiveContract();
+    const evalRes = this.evaluateActiveContract(contract);
+    if (!evalRes.completed) return false;
+
+    this.audio.init();
+    this.audio.triggerSwitchClick();
+    this.moneyRp += contract.rewardRp;
+    this.contractsCompletedCount += 1;
+    this.terrain.prepareJobZone(contract.kind);
+    this.environment.syncAllGravel(this.terrain);
+    if (contract.kind === 'logging_haul' || contract.kind === 'logging_bulk') {
+      this.environment.timberLogging.respawnLogsAndTruck(this.terrain);
+      this.grappleClosed = false;
+      this.grappleAnimRatio = 0;
+      this.excavator.setGrappleCloseRatio(0, false);
+    }
+    if (contract.kind === 'palm_fell' || contract.kind === 'palm_process') {
+      this.environment.palmPlantation.resetAll();
+    }
+    const palmCounts = this.environment.palmPlantation.getProgressCounts();
+    this.contractStartGoldM3 = this.goldOreMinedM3;
+    this.contractStartLoads = this.truckDeliveredLoads;
+    this.contractStartLogsDelivered = this.environment.timberLogging.getTotalLogsDelivered();
+    this.contractStartPalmsFelled = palmCounts.felledOrMore;
+    this.contractStartPalmsProcessed = palmCounts.mulched;
+    this.contractTruckProgressM3 = 0;
+    this.setNotice(`Upah +${formatRupiah(contract.rewardRp)} diterima! Tugas siap diulang atau pilih tugas baru.`, 6.0);
+    this.saveCareerState();
+    this.emitTelemetry();
+    return true;
+  }
+
+  public buyFuel(mode: 'partial' | 'full'): boolean {
+    this.audio.init();
+    const maxL = this.getFuelCapacityLiters();
+    const missingL = Math.max(0, maxL - this.fuelLiters);
+    if (missingL <= 0.4) {
+      this.setNotice('Tangki solar sudah penuh.');
+      this.emitTelemetry();
+      return false;
+    }
+    const targetAddL = mode === 'full' ? missingL : Math.min(missingL, maxL * 0.35);
+    const costRp = Math.max(1000, Math.round(targetAddL * DIESEL_PRICE_PER_LITER_RP));
+    if (this.moneyRp < costRp) {
+      this.setNotice('Saldo uang tidak mencukupi untuk membeli solar.');
+      this.emitTelemetry();
+      return false;
+    }
+    this.moneyRp -= costRp;
+    this.fuelLiters = Math.min(maxL, this.fuelLiters + targetAddL);
+    this.audio.triggerSwitchClick();
+    this.setNotice(`Solar diisi +${targetAddL.toFixed(0)} L (${formatRupiah(costRp)}).`);
+    this.saveCareerState();
+    this.emitTelemetry();
+    return true;
+  }
+
+  public buyFreeEmergencyFuel(): boolean {
+    const maxL = this.getFuelCapacityLiters();
+    const fuelPct = (this.fuelLiters / maxL) * 100;
+    const minRefuelCost = Math.round(maxL * 0.35 * DIESEL_PRICE_PER_LITER_RP);
+    if (fuelPct > 6 && this.moneyRp >= minRefuelCost) return false;
+    this.audio.init();
+    this.audio.triggerSwitchClick();
+    const addL = maxL * 0.25;
+    this.fuelLiters = Math.min(maxL, this.fuelLiters + addL);
+    this.setNotice(`BBM Darurat Proyek +${addL.toFixed(0)} L diisi gratis agar alat kembali beroperasi.`);
+    this.saveCareerState();
+    this.emitTelemetry();
+    return true;
+  }
+
+  public buySparepartService(partId: 'teeth' | 'hydraulic' | 'engine' | 'full_overhaul'): boolean {
+    this.audio.init();
+    const item = SPAREPART_SHOP_ITEMS.find((i) => i.id === partId);
+    if (!item) return false;
+    if (this.moneyRp < item.costRp) {
+      this.setNotice('Saldo tidak cukup untuk servis suku cadang ini.');
+      this.emitTelemetry();
+      return false;
+    }
+    const needsRepair =
+      (partId === 'teeth' && this.teethWearPct < 99) ||
+      (partId === 'hydraulic' && this.hydraulicWearPct < 99) ||
+      (partId === 'engine' && this.engineWearPct < 99) ||
+      (partId === 'full_overhaul' &&
+        (this.teethWearPct < 99 || this.hydraulicWearPct < 99 || this.engineWearPct < 99));
+    if (!needsRepair) {
+      this.setNotice('Kondisi komponen tersebut masih 100% prima.');
+      this.emitTelemetry();
+      return false;
+    }
+
+    this.moneyRp -= item.costRp;
+    if (partId === 'teeth') {
+      this.teethWearPct = 100;
+      this.recentDamagedParts = this.recentDamagedParts.filter((p) => p !== 'teeth');
+    } else if (partId === 'hydraulic') {
+      this.hydraulicWearPct = 100;
+      this.recentDamagedParts = this.recentDamagedParts.filter((p) => p !== 'hydraulic');
+    } else if (partId === 'engine') {
+      this.engineWearPct = 100;
+      this.recentDamagedParts = this.recentDamagedParts.filter((p) => p !== 'engine');
+    } else {
+      this.teethWearPct = 100;
+      this.hydraulicWearPct = 100;
+      this.engineWearPct = 100;
+      this.recentDamagedParts = [];
+      this.recentDamageTimer = 0;
+    }
+    this.audio.triggerSwitchClick();
+    this.setNotice(`${item.title} selesai (${formatRupiah(item.costRp)}).`);
+    this.saveCareerState();
+    this.emitTelemetry();
+    return true;
+  }
+
+  public buyUpgrade(key: UpgradeKey): boolean {
+    this.audio.init();
+    const currentLv = this.upgrades[key];
+    if (currentLv >= 4) return false;
+    const spec = UPGRADE_SPECS[key];
+    const nextTier = spec.tiers[currentLv]; // 0-indexed, currentLv 1 -> index 1 is Lv 2
+    if (!nextTier || this.moneyRp < nextTier.costRp) {
+      this.setNotice('Saldo belum cukup untuk upgrade ini.');
+      this.emitTelemetry();
+      return false;
+    }
+    const prevMaxFuel = this.getFuelCapacityLiters();
+    this.moneyRp -= nextTier.costRp;
+    this.upgrades = { ...this.upgrades, [key]: currentLv + 1 };
+    if (key === 'tankLevel') {
+      const nextMaxFuel = this.getFuelCapacityLiters();
+      this.fuelLiters = Math.min(nextMaxFuel, this.fuelLiters + Math.max(0, nextMaxFuel - prevMaxFuel));
+    }
+    this.audio.triggerSwitchClick();
+    this.setNotice(`Upgrade berhasil: ${nextTier.name}!`);
+    this.saveCareerState();
+    this.emitTelemetry();
+    return true;
+  }
+
+  public selectOrBuyBucketType(typeId: BucketTypeId): boolean {
+    this.audio.init();
+    const spec = BUCKET_TYPES[typeId];
+    if (!spec) return false;
+
+    if (!this.unlockedBucketTypes.includes(typeId)) {
+      if (this.moneyRp < spec.priceRp) {
+        this.setNotice(`Saldo tidak cukup untuk membeli ${spec.name}.`);
+        this.emitTelemetry();
+        return false;
+      }
+      this.moneyRp -= spec.priceRp;
+      this.unlockedBucketTypes = [...this.unlockedBucketTypes, typeId];
+      this.setNotice(`Sekop baru dibeli & dipasang: ${spec.name}!`);
+    } else {
+      this.setNotice(`Sekop diganti ke ${spec.name}.`);
+    }
+
+    if (this.equippedBucketType === 'log_grapple' && typeId !== 'log_grapple') {
+      this.environment.timberLogging.releaseHeldLog();
+      this.grappleClosed = false;
+      this.grappleAnimRatio = 0;
+      this.excavator.setGrappleCloseRatio(0, false);
+    }
+
+    this.equippedBucketType = typeId;
+    this.excavator.setBucketType(typeId);
+    const nextCap = this.getBucketCapacityM3();
+    if (typeId === 'log_grapple') {
+      this.bucketLoadM3 = 0;
+      this.excavator.setDirtLoadRatio(0);
+    } else {
+      if (this.bucketLoadM3 > nextCap) {
+        this.bucketLoadM3 = nextCap;
+      }
+      this.excavator.setDirtLoadRatio(nextCap > 0.01 ? this.bucketLoadM3 / nextCap : 0);
+    }
+    this.audio.triggerSwitchClick();
+    this.saveCareerState();
+    this.emitTelemetry();
+    return true;
+  }
+
+  public cycleUnlockedBucketType(): void {
+    if (this.unlockedBucketTypes.length <= 1) return;
+    const idx = this.unlockedBucketTypes.indexOf(this.equippedBucketType);
+    const next = this.unlockedBucketTypes[(idx + 1) % this.unlockedBucketTypes.length];
+    this.selectOrBuyBucketType(next);
+  }
+
+  public toggleGrappleClamp(): boolean {
+    if (this.equippedBucketType !== 'log_grapple' || this.vehicleControlMode !== 'excavator') {
+      return false;
+    }
+    this.audio.init();
+    if (this.isTippedOver) {
+      this.setNotice('Ekskavator terguling! Panggil Ekskavator Derek terlebih dahulu.');
+      this.emitTelemetry();
+      return false;
+    }
+    if (this.engineState !== 'running' || this.fuelLiters <= 0.1) {
+      this.audio.triggerSwitchClick();
+      this.setNotice('Nyalakan mesin ekskavator (P) terlebih dahulu untuk menggerakkan penjepit kayu.');
+      this.emitTelemetry();
+      return false;
+    }
+
+    this.audio.triggerSwitchClick();
+    this.grappleClosed = !this.grappleClosed;
+
+    if (this.grappleClosed) {
+      this.excavator.grappleGrabAnchor.getWorldPosition(_grapplePos);
+      const grabbed = this.environment.timberLogging.tryGrabNearestLog(
+        _grapplePos,
+        this.excYaw + this.excavator.swingAngle,
+      );
+      if (grabbed) {
+        this.setNotice('Kayu gelondongan dijepit secara manual! Angkat ke atas bak truk lalu tekan Spasi untuk menjatuhkan.');
+      } else {
+        this.setNotice('Rahang penjepit menutup. Arahkan ujung penjepit tepat ke batang kayu sebelum menekan Spasi.');
+      }
+    } else {
+      const res = this.environment.timberLogging.releaseHeldLog();
+      if (res.loadedToTruck) {
+        this.setNotice(`Kayu dijatuhkan alami ke bak truk kayu (${res.truckLoadedCount}/6 batang)!`);
+      } else if (res.released) {
+        this.setNotice('Batang kayu dilepas.');
+      } else {
+        this.setNotice('Rahang penjepit kayu dibuka.');
+      }
+    }
+
+    this.emitTelemetry();
+    return this.grappleClosed;
   }
 
   public setTimeOfDay(tod: TimeOfDay): void {
@@ -598,24 +1120,26 @@ export class SimulatorEngine {
 
   private applyTimeOfDay(tod: TimeOfDay): void {
     if (tod === 'daylight') {
-      this.skyUniforms.topColor.value.setHex(0x3b78b8);
-      this.skyUniforms.bottomColor.value.setHex(0xc9dae6);
-      (this.scene.background as THREE.Color).setHex(0xc9dae6);
-      (this.scene.fog as THREE.FogExp2).color.setHex(0xc9dae6);
-      (this.scene.fog as THREE.FogExp2).density = 0.004;
-      this.sunLight.color.setHex(0xfff1d6);
-      this.sunLight.intensity = 2.35;
+      this.skyUniforms.topColor.value.setHex(0x2d73ba);
+      this.skyUniforms.bottomColor.value.setHex(0xd2e4ef);
+      this.skyUniforms.cloudColor.value.setHex(0xf8fbff);
+      (this.scene.background as THREE.Color).setHex(0xd2e4ef);
+      (this.scene.fog as THREE.FogExp2).color.setHex(0xd2e4ef);
+      (this.scene.fog as THREE.FogExp2).density = 0.0022;
+      this.sunLight.color.setHex(0xfff3db);
+      this.sunLight.intensity = 2.4;
       this.sunLight.position.set(42, 58, 36);
       this.hemiLight.color.setHex(0xa3cef1);
-      this.hemiLight.groundColor.setHex(0x6b533b);
-      this.hemiLight.intensity = 0.72;
+      this.hemiLight.groundColor.setHex(0x5b4a33);
+      this.hemiLight.intensity = 0.74;
       this.renderer.toneMappingExposure = 1.08;
     } else if (tod === 'golden') {
       this.skyUniforms.topColor.value.setHex(0x2c4a7a);
       this.skyUniforms.bottomColor.value.setHex(0xe8a87c);
+      this.skyUniforms.cloudColor.value.setHex(0xfed7aa);
       (this.scene.background as THREE.Color).setHex(0xe2a882);
       (this.scene.fog as THREE.FogExp2).color.setHex(0xe2a882);
-      (this.scene.fog as THREE.FogExp2).density = 0.0046;
+      (this.scene.fog as THREE.FogExp2).density = 0.0026;
       this.sunLight.color.setHex(0xffb56b);
       this.sunLight.intensity = 2.6;
       this.sunLight.position.set(-55, 22, 42);
@@ -627,9 +1151,10 @@ export class SimulatorEngine {
       // dusk
       this.skyUniforms.topColor.value.setHex(0x0c1428);
       this.skyUniforms.bottomColor.value.setHex(0x2a3c58);
+      this.skyUniforms.cloudColor.value.setHex(0x475569);
       (this.scene.background as THREE.Color).setHex(0x1f2d42);
       (this.scene.fog as THREE.FogExp2).color.setHex(0x1f2d42);
-      (this.scene.fog as THREE.FogExp2).density = 0.0052;
+      (this.scene.fog as THREE.FogExp2).density = 0.0032;
       this.sunLight.color.setHex(0x7aa2d4);
       this.sunLight.intensity = 0.85;
       this.sunLight.position.set(-35, 32, -40);
@@ -669,7 +1194,19 @@ export class SimulatorEngine {
 
   public toggleEngineStarter(): EngineState {
     this.audio.init();
+    if (this.isTippedOver) {
+      this.audio.triggerSwitchClick();
+      this.setNotice('Ekskavator terguling! Panggil Ekskavator Derek terlebih dahulu.', 6.0);
+      this.emitTelemetry();
+      return 'off';
+    }
     if (this.engineState === 'off') {
+      if (this.fuelLiters <= 0.15) {
+        this.audio.triggerSwitchClick();
+        this.setNotice('Solar habis (0%)! Beli solar di Toko Alat Berat sebelum menyalakan mesin.', 6.0);
+        this.emitTelemetry();
+        return 'off';
+      }
       this.engineState = 'starting';
       this.starterTimer = 0.88;
       this.audio.triggerStarterCrank();
@@ -688,7 +1225,8 @@ export class SimulatorEngine {
     this.audio.triggerSwitchClick();
 
     if (this.vehicleControlMode === 'excavator') {
-      if (this.truckLoadedM3 >= TRUCK_TARGET_M3 - 0.05 || this.truckHaulState !== 'loading') {
+      const truckTarget = this.getTruckTargetM3();
+      if (this.truckLoadedM3 >= truckTarget - 0.05 || this.truckHaulState !== 'loading') {
         this.vehicleControlMode = 'truck';
         this.truckHaulState = 'manual';
         this.truckManualBedInput = 0;
@@ -696,6 +1234,7 @@ export class SimulatorEngine {
         this.controls.target.set(this.truckX, this.truckY + 2.0, this.truckZ);
       }
     } else {
+      const truckTarget = this.getTruckTargetM3();
       this.vehicleControlMode = 'excavator';
       this.truckManualBedInput = 0;
       if (this.truckLoadedM3 <= 0.15) {
@@ -706,7 +1245,7 @@ export class SimulatorEngine {
           this.truckHaulState = 'returning';
           this.truckWaypointIdx = 0;
         }
-      } else if (this.truckLoadedM3 >= TRUCK_TARGET_M3 - 0.05) {
+      } else if (this.truckLoadedM3 >= truckTarget - 0.05) {
         this.truckHaulState = 'hauling_out';
         this.truckWaypointIdx = 0;
       } else {
@@ -736,21 +1275,47 @@ export class SimulatorEngine {
     this.excavator.applyJointAngles();
   }
 
-  public teleportToMissionZone(missionId: MissionId): void {
-    if (missionId === 'trench') {
+  public teleportToActiveContract(): void {
+    const kind = this.getActiveContract().kind;
+    if (kind === 'quarry_trench') {
       this.excX = -15;
       this.excZ = 10.5;
       this.excYaw = 0;
       this.excavator.swingAngle = 0;
-    } else if (missionId === 'truck') {
+    } else if (kind === 'quarry_haul' || kind === 'quarry_convoy') {
       this.excX = 16.5;
       this.excZ = -13.5;
       this.excYaw = -Math.PI * 0.45;
       this.excavator.swingAngle = 0;
-    } else if (missionId === 'grading') {
+    } else if (kind === 'quarry_grading') {
       this.excX = 11.5;
       this.excZ = 17;
       this.excYaw = Math.PI * 0.5;
+      this.excavator.swingAngle = 0;
+    } else if (kind === 'quarry_basin') {
+      this.excX = 0;
+      this.excZ = 15.2;
+      this.excYaw = 0;
+      this.excavator.swingAngle = 0;
+    } else if (kind === 'quarry_embankment') {
+      this.excX = 18;
+      this.excZ = -4.2;
+      this.excYaw = 0;
+      this.excavator.swingAngle = 0;
+    } else if (kind === 'gold_extract' || kind === 'gold_bulk') {
+      this.excX = 91.5;
+      this.excZ = 22.0;
+      this.excYaw = Math.PI * 0.5;
+      this.excavator.swingAngle = 0;
+    } else if (kind === 'logging_haul' || kind === 'logging_bulk') {
+      this.excX = -39.5;
+      this.excZ = 41.5;
+      this.excYaw = -Math.PI * 0.44;
+      this.excavator.swingAngle = 0;
+    } else if (kind === 'palm_fell' || kind === 'palm_process') {
+      this.excX = -42.5;
+      this.excZ = -31.5;
+      this.excYaw = -Math.PI * 0.72;
       this.excavator.swingAngle = 0;
     } else {
       this.excX = 0;
@@ -758,6 +1323,10 @@ export class SimulatorEngine {
       this.excYaw = Math.PI * 0.15;
       this.excavator.swingAngle = 0;
     }
+    this.isTippedOver = false;
+    this.rollAnimAngle = 0;
+    this.excPitch = 0;
+    this.excRoll = 0;
     this.excY = this.terrain.getHeightAt(this.excX, this.excZ);
     this.excavator.root.position.set(this.excX, this.excY, this.excZ);
     this.excavator.root.rotation.y = this.excYaw;
@@ -766,14 +1335,101 @@ export class SimulatorEngine {
     this.controls.target.set(this.excX, this.excY + 2.0, this.excZ);
   }
 
+  public rescueTippedExcavator(): boolean {
+    if (!this.isTippedOver) return false;
+    this.audio.init();
+    this.audio.triggerSwitchClick();
+
+    const paid = this.moneyRp >= TIP_RESCUE_COST_RP;
+    if (paid) {
+      this.moneyRp -= TIP_RESCUE_COST_RP;
+    }
+
+    // Find safest flattest nearby terrain spot free of steep slopes & obstacles
+    const radii = [0, 3.0, 5.5, 8.5, 12.0];
+    let bestX = this.excX;
+    let bestZ = this.excZ;
+    let bestSlope = 999;
+
+    outer: for (let ri = 0; ri < radii.length; ri++) {
+      const r = radii[ri];
+      const steps = r === 0 ? 1 : 12;
+      for (let si = 0; si < steps; si++) {
+        const a = (si / steps) * Math.PI * 2;
+        const cx = THREE.MathUtils.clamp(this.excX + Math.cos(a) * r, -110, 110);
+        const cz = THREE.MathUtils.clamp(this.excZ + Math.sin(a) * r, -110, 110);
+        const h1 = this.terrain.getHeightAt(cx + 1.8, cz);
+        const h2 = this.terrain.getHeightAt(cx - 1.8, cz);
+        const h3 = this.terrain.getHeightAt(cx, cz + 1.8);
+        const h4 = this.terrain.getHeightAt(cx, cz - 1.8);
+        const slope = Math.hypot((h1 - h2) / 3.6, (h3 - h4) / 3.6);
+        this.excX = cx;
+        this.excZ = cz;
+        const blocked = this.hasBodyEnvironmentCollision();
+        if (!blocked && slope < bestSlope) {
+          bestSlope = slope;
+          bestX = cx;
+          bestZ = cz;
+          if (slope < 0.22) break outer;
+        }
+      }
+    }
+
+    this.excX = bestX;
+    this.excZ = bestZ;
+    this.excY = this.terrain.getHeightAt(bestX, bestZ);
+    this.excPitch = 0;
+    this.excRoll = 0;
+    this.rollAnimAngle = 0;
+    this.isTippedOver = false;
+    this.valveSwing = 0;
+    this.valveStick = 0;
+    this.valveBoom = 0;
+    this.valveBucket = 0;
+    this.valveDrive = 0;
+    this.valveSteer = 0;
+    this.resetExcavatorPose();
+
+    this.dustSystem.emitBurst(bestX, this.excY + 0.35, bestZ, 12, 1.2, 0.25, 1.2, 0.2, 1.5, 1.3, 0.45, 0.35);
+    this.setNotice(
+      paid
+        ? `Ekskavator berhasil diderek tegak oleh crane penyelamat (${formatRupiah(TIP_RESCUE_COST_RP)}).`
+        : 'Ekskavator diderek tegak dengan bantuan darurat proyek (Gratis karena saldo minim).',
+      6.5,
+    );
+    this.saveCareerState();
+    this.emitTelemetry();
+    return true;
+  }
+
   public resetTerrainAndProgress(): void {
     this.terrain.resetTerrain();
+    this.trackMarks.reset();
     this.dustSystem.reset();
     this.environment.syncAllGravel(this.terrain);
+    this.environment.timberLogging.resetAll(this.terrain);
+    this.environment.palmPlantation.resetAll();
+    this.environment.resetAllWorkers(this.terrain);
+    this.isTippedOver = false;
+    this.rollAnimAngle = 0;
+    this.collisionDamageCooldown = 0;
+    this.collisionSoundCooldown = 0;
+    this.recentDamagedParts = [];
+    this.recentDamageTimer = 0;
+    this.grappleClosed = false;
+    this.grappleAnimRatio = 0;
+    this.excavator.setGrappleCloseRatio(0, false);
     this.bucketLoadM3 = 0;
     this.totalExcavatedM3 = 0;
+    this.goldOreMinedM3 = 0;
     this.truckLoadedM3 = 0;
     this.truckDeliveredLoads = 0;
+    this.contractStartGoldM3 = 0;
+    this.contractStartLoads = 0;
+    this.contractStartLogsDelivered = 0;
+    this.contractStartPalmsFelled = 0;
+    this.contractStartPalmsProcessed = 0;
+    this.contractTruckProgressM3 = 0;
     this.vehicleControlMode = 'excavator';
     this.truckHaulState = 'loading';
     this.truckX = 10.5;
@@ -794,7 +1450,8 @@ export class SimulatorEngine {
     this.environment.dumpTruck.updateVisuals(0.016, 0, 0, 0, false, 0);
     this.excavator.setDirtLoadRatio(0);
     this.environment.setTruckFillRatio(0);
-    this.teleportToMissionZone(this.activeMission);
+    this.teleportToActiveContract();
+    this.setNotice('Kontur tanah & posisi kendaraan direset. Saldo dan upgrade alat tetap tersimpan.');
     this.emitTelemetry();
   }
 
@@ -834,9 +1491,50 @@ export class SimulatorEngine {
     const dt = Math.min((now - this.lastTimeMs) / 1000, 0.05);
     this.lastTimeMs = now;
 
-    this.stepPhysics(dt);
+    this.stepPhysics(dt, now / 1000);
     this.stepDumpTruck(dt, now / 1000);
-    this.environment.updateFleet(dt, now / 1000, this.terrain);
+
+    setObb2D(_excChassisObb, this.excX, this.excZ, this.excYaw, 1.66, -2.35, 2.35);
+    setObb2D(
+      _excTurretObb,
+      this.excX,
+      this.excZ,
+      this.excYaw + this.excavator.swingAngle,
+      1.46,
+      -2.72,
+      1.58,
+    );
+    setObb2D(_truckObb, this.truckX, this.truckZ, this.truckYaw, 1.58, -4.12, 4.40);
+    this.populateArmWorldPoints();
+    const blockers: FleetBlockerContext = {
+      excChassisObb: _excChassisObb,
+      excTurretObb: _excTurretObb,
+      truckObb: _truckObb,
+      officeObb: _officeObb,
+      armPoints: _armPoints,
+    };
+    this.environment.updateFleet(dt, now / 1000, this.terrain, blockers);
+    const workerHits = this.environment.updateWorkers(dt, now / 1000, this.terrain, {
+      excX: this.excX,
+      excZ: this.excZ,
+      excSpeed: this.lastExcMoveSpeed,
+      truckX: this.truckX,
+      truckZ: this.truckZ,
+      armPoints: _armPoints,
+      armSpeed: this.lastArmStrikeSpeed,
+      fleetColliders: this.environment.getFleetColliders(),
+    });
+    if (workerHits > 0) {
+      const fine = workerHits * WORKER_FINE_RP;
+      this.moneyRp = Math.max(0, this.moneyRp - fine);
+      this.audio.triggerImpactSound(0.95, 'worker');
+      this.setNotice(
+        `BAHAYA! Pekerja tertabrak ekskavator! Denda keselamatan ${formatRupiah(fine)}.`,
+        7.0,
+      );
+      this.saveCareerState();
+    }
+    this.skyUniforms.uTime.value = now / 1000;
     this.excavator.updateBeacon(this.engineState === 'running' ? now / 1000 : 0);
     this.excavator.updateCabMechanisms(dt, this.cabDoorOpen, this.wiperActive);
     this.excavator.updateStarterSwitch(dt, this.engineState);
@@ -866,7 +1564,64 @@ export class SimulatorEngine {
     this.scheduleNextFrame();
   };
 
-  private stepPhysics(dt: number): void {
+  private stepPhysics(dt: number, elapsedSec: number): void {
+    if (this.noticeTimer > 0) {
+      this.noticeTimer -= dt;
+      if (this.noticeTimer <= 0) {
+        this.noticeTimer = 0;
+        this.lastNoticeText = '';
+      }
+    }
+    if (this.collisionDamageCooldown > 0) {
+      this.collisionDamageCooldown = Math.max(0, this.collisionDamageCooldown - dt);
+    }
+    if (this.collisionSoundCooldown > 0) {
+      this.collisionSoundCooldown = Math.max(0, this.collisionSoundCooldown - dt);
+    }
+    if (this.recentDamageTimer > 0) {
+      this.recentDamageTimer -= dt;
+      if (this.recentDamageTimer <= 0) {
+        this.recentDamageTimer = 0;
+        if (this.recentDamagedParts.length > 0) {
+          this.recentDamagedParts = [];
+        }
+      }
+    }
+
+    // If tipped over, lock excavator movement & hydraulics until crane rescue is paid
+    if (this.isTippedOver) {
+      this.lastExcMoveSpeed = 0;
+      this.lastArmStrikeSpeed = 0;
+      this.valveSwing = 0;
+      this.valveStick = 0;
+      this.valveBoom = 0;
+      this.valveBucket = 0;
+      this.valveDrive = 0;
+      this.valveSteer = 0;
+      this.rollAnimAngle = THREE.MathUtils.damp(this.rollAnimAngle, this.tipSide * 1.38, 6.2, dt);
+      const groundAtCenter = this.terrain.getHeightAt(this.excX, this.excZ);
+      this.excY = THREE.MathUtils.damp(this.excY, groundAtCenter - 0.14, 10, dt);
+      this.excavator.root.position.set(this.excX, this.excY, this.excZ);
+      this.excavator.root.rotation.y = this.excYaw;
+      this.excavator.chassisPivot.rotation.set(this.excPitch * 0.35, 0, this.rollAnimAngle);
+      this.excavator.applyJointAngles(true);
+      this.excavator.updateInteriorJoysticks(0, 0, 0, 0, 0, 0);
+      this.exhaustSmokeAccum = 0;
+
+      this.terrain.updateParticles(dt, () => false, () => {});
+      this.dustSystem.update(dt, (x, z) => this.terrain.getHeightAt(x, z));
+      this.excavator.grappleGrabAnchor.getWorldPosition(_grapplePos);
+      this.environment.timberLogging.update(
+        dt,
+        elapsedSec,
+        this.terrain,
+        _grapplePos,
+        this.excYaw + this.excavator.swingAngle,
+      );
+      this.audio.update(dt, 0, 0, 0, false, 0, 'off');
+      return;
+    }
+
     if (this.engineState === 'starting') {
       this.starterTimer -= dt;
       if (this.starterTimer <= 0) {
@@ -879,9 +1634,57 @@ export class SimulatorEngine {
       this.startupFlare = Math.max(0, this.startupFlare - dt);
     }
 
-    const speedMult = this.speedMode === 'precision' ? 0.55 : this.speedMode === 'turbo' ? 1.45 : 1.0;
+    // Consume Diesel Fuel & accumulate gentle mechanical wear while operating
     const truckDriving = this.vehicleControlMode === 'truck';
-    const excHydActive = this.engineState === 'running' && !truckDriving ? 1 : 0;
+    if (this.engineState === 'running' || (truckDriving && Math.abs(this.truckSpeed) > 0.25)) {
+      const workIntensity = truckDriving
+        ? Math.min(1, Math.abs(this.truckSpeed) / this.getTruckMaxSpeed())
+        : Math.min(
+            1,
+            Math.max(
+              Math.abs(this.valveSwing),
+              Math.abs(this.valveStick),
+              Math.abs(this.valveBoom),
+              Math.abs(this.valveBucket),
+              Math.abs(this.valveDrive),
+            ) * 0.8 +
+              this.digResistance * 0.55,
+          );
+      const engineEfficiency = 1 - (this.upgrades.engineLevel - 1) * 0.10;
+      const wearFuelPenalty = 1 + Math.max(0, (70 - this.engineWearPct) / 70) * 0.28;
+      const burnLitersPerSec = (0.10 + workIntensity * 0.44) * engineEfficiency * wearFuelPenalty;
+      this.fuelLiters = Math.max(0, this.fuelLiters - burnLitersPerSec * dt);
+
+      const durabilityMult = 1 - (this.upgrades.tankLevel - 1) * 0.08;
+      this.engineWearPct = Math.max(
+        0,
+        this.engineWearPct - (0.012 + workIntensity * 0.032) * durabilityMult * dt,
+      );
+      if (!truckDriving && workIntensity > 0.08) {
+        this.hydraulicWearPct = Math.max(
+          0,
+          this.hydraulicWearPct - workIntensity * 0.036 * durabilityMult * dt,
+        );
+      }
+
+      if (this.fuelLiters <= 0.001) {
+        this.fuelLiters = 0;
+        if (this.engineState !== 'off') {
+          this.engineState = 'off';
+          this.starterTimer = 0;
+          this.startupFlare = 0;
+          this.audio.triggerEngineShutdown();
+        }
+        this.setNotice('Solar habis (0%)! Isi ulang solar di Toko Alat Berat.', 7.0);
+        this.saveCareerState();
+        this.emitTelemetry();
+      }
+    }
+
+    const baseSpeedMult = this.speedMode === 'precision' ? 0.55 : this.speedMode === 'turbo' ? 1.45 : 1.0;
+    const speedMult = baseSpeedMult * this.getEnginePowerMult();
+    const hydSpeedMult = baseSpeedMult * this.getHydraulicSpeedMult();
+    const excHydActive = this.engineState === 'running' && !truckDriving && this.fuelLiters > 0 ? 1 : 0;
 
     // Combine keyboard and virtual joystick inputs
     const rawSwing = truckDriving
@@ -951,48 +1754,81 @@ export class SimulatorEngine {
     // 1. Track Undercarriage Locomotion
     const prevX = this.excX;
     const prevZ = this.excZ;
+    const prevYaw = this.excYaw;
+    const wasArmEnvBlocked = this.findArmObstacleCollision() !== null;
     const turnSpeed = 0.85 * speedMult * trackTraction;
     const driveSpeed = 4.6 * speedMult * trackTraction;
 
     this.excYaw += this.valveSteer * turnSpeed * dt;
     const fwdStep = this.valveDrive * driveSpeed * dt;
-    this.excX += Math.sin(this.excYaw) * fwdStep;
-    this.excZ += Math.cos(this.excYaw) * fwdStep;
+    let candX = THREE.MathUtils.clamp(this.excX + Math.sin(this.excYaw) * fwdStep, -114, 114);
+    let candZ = THREE.MathUtils.clamp(this.excZ + Math.cos(this.excYaw) * fwdStep, -114, 114);
 
-    // Clamp inside quarry playable basin
-    this.excX = THREE.MathUtils.clamp(this.excX, -68, 68);
-    this.excZ = THREE.MathUtils.clamp(this.excZ, -68, 68);
-
-    // Soft collision with dynamic Dump Truck, Site Office, and Project Fleet Vehicles
-    const distTruck = Math.hypot(this.excX - this.truckX, this.excZ - this.truckZ);
-    if (distTruck < 5.2) {
-      const push = (5.2 - distTruck) / Math.max(distTruck, 0.01);
-      this.excX += (this.excX - this.truckX) * push;
-      this.excZ += (this.excZ - this.truckZ) * push;
-    }
-    const distOffice = Math.hypot(this.excX + 24, this.excZ + 4);
-    if (distOffice < 5.4) {
-      const push = (5.4 - distOffice) / Math.max(distOffice, 0.01);
-      this.excX += (this.excX + 24) * push;
-      this.excZ += (this.excZ + 4) * push;
-    }
-    const obstacles = this.environment.getVehicleObstacles();
-    for (let i = 0; i < obstacles.length; i++) {
-      const obs = obstacles[i];
-      const dx = this.excX - obs.x;
-      const dz = this.excZ - obs.z;
-      const d = Math.hypot(dx, dz);
-      if (d < obs.radius) {
-        const push = (obs.radius - d) / Math.max(d, 0.01);
-        this.excX += dx * push;
-        this.excZ += dz * push;
+    // Block climbing sheer cliff faces or ultra-steep hills (>36 deg uphill)
+    if (Math.abs(fwdStep) > 0.002) {
+      const moveDir = Math.sign(fwdStep);
+      const lookX = THREE.MathUtils.clamp(candX + Math.sin(this.excYaw) * moveDir * 1.45, -114, 114);
+      const lookZ = THREE.MathUtils.clamp(candZ + Math.cos(this.excYaw) * moveDir * 1.45, -114, 114);
+      const hCurr = this.terrain.getHeightAt(prevX, prevZ);
+      const hLook = this.terrain.getHeightAt(lookX, lookZ);
+      const riseRun = (hLook - hCurr) / Math.max(0.4, Math.hypot(lookX - prevX, lookZ - prevZ));
+      if (riseRun > 0.72) {
+        candX = prevX;
+        candZ = prevZ;
+        if (this.collisionSoundCooldown <= 0 && Math.abs(this.valveDrive) > 0.25) {
+          this.collisionSoundCooldown = 0.45;
+          this.audio.triggerImpactSound(0.42, 'stone');
+        }
+        if (this.collisionDamageCooldown <= 0) {
+          this.setNotice('Lereng tebing/bukit terlalu curam untuk didaki ekskavator!', 3.2);
+        }
       }
     }
 
-    // Track UV tread scrolling
+    this.excX = candX;
+    this.excZ = candZ;
+
+    // 2D OBB & Circle obstacle resolution against vehicles, buildings, highway trucks, boulders, fuel drums & standing oil palms
+    const bodyImpactKind = this.resolveExcavatorBodyCollisions();
+
+    // Anti-wedge revert if still intersecting any solid vehicle, building, boulder, or palm
+    if (
+      Math.abs(this.excX - prevX) > 0.0001 ||
+      Math.abs(this.excZ - prevZ) > 0.0001 ||
+      Math.abs(this.excYaw - prevYaw) > 0.0001
+    ) {
+      if (this.hasBodyEnvironmentCollision()) {
+        this.excX = prevX;
+        this.excZ = prevZ;
+        this.excYaw = prevYaw;
+      }
+
+      if (!wasArmEnvBlocked) {
+        this.applyChassisJackTransform();
+        const armHit = this.findArmObstacleCollision();
+        if (armHit) {
+          this.excX = prevX;
+          this.excZ = prevZ;
+          this.excYaw = prevYaw;
+          this.applyChassisJackTransform();
+          this.applyCollisionDamage(armHit, Math.abs(this.valveDrive * driveSpeed) + Math.abs(this.valveSteer) * 0.6, this.excX, this.excY + 1.1, this.excZ);
+        }
+      }
+    }
+
+    if (bodyImpactKind) {
+      const impactSpd = Math.abs(this.valveDrive * driveSpeed) + Math.abs(this.valveSteer) * 0.7;
+      this.applyCollisionDamage(bodyImpactKind, impactSpd, this.excX, this.excY + 0.9, this.excZ);
+    }
+
+    const actualDriveSpeed = Math.hypot(this.excX - prevX, this.excZ - prevZ) / Math.max(dt, 0.001);
+    this.lastExcMoveSpeed = Math.max(actualDriveSpeed, Math.abs(this.valveDrive * driveSpeed) * (bodyImpactKind === 'palm' ? 1.0 : 0.25));
+
+    // Track UV tread scrolling & persistent ground grouser track imprints
     const leftTrackMove = fwdStep - this.valveSteer * turnSpeed * dt * 1.25;
     const rightTrackMove = fwdStep + this.valveSteer * turnSpeed * dt * 1.25;
     this.excavator.scrollTracks(leftTrackMove, rightTrackMove);
+    this.trackMarks.recordStep(this.excX, this.excZ, this.excYaw, this.terrain);
 
     // Tracked chassis terrain conformance (sample 4 track corners)
     const sinY = Math.sin(this.excYaw);
@@ -1018,8 +1854,43 @@ export class SimulatorEngine {
     const targetRoll = Math.atan2((hFR + hBR) * 0.5 - (hFL + hBL) * 0.5, hw * 2);
 
     this.excY = THREE.MathUtils.damp(this.excY, avgY, 12, dt);
-    this.excPitch = THREE.MathUtils.damp(this.excPitch, THREE.MathUtils.clamp(targetPitch, -0.45, 0.45), 10, dt);
-    this.excRoll = THREE.MathUtils.damp(this.excRoll, THREE.MathUtils.clamp(targetRoll, -0.45, 0.45), 10, dt);
+    this.excPitch = THREE.MathUtils.damp(this.excPitch, THREE.MathUtils.clamp(targetPitch, -0.64, 0.64), 10, dt);
+    this.excRoll = THREE.MathUtils.damp(this.excRoll, THREE.MathUtils.clamp(targetRoll, -0.64, 0.64), 10, dt);
+
+    // Check lateral & combined slope rollover stability (cantilevered boom load adds tip moment sideways)
+    const swingSideMoment =
+      Math.sin(this.excavator.swingAngle) *
+      (0.035 + (this.bucketLoadM3 > 0.2 || this.environment.timberLogging.isHoldingLog() ? 0.045 : 0));
+    const effectiveRoll = Math.abs(this.excRoll + swingSideMoment * 0.4);
+    const effectiveSlope = Math.hypot(this.excPitch, this.excRoll);
+    if (effectiveRoll > 0.47 || effectiveSlope > 0.58) {
+      this.isTippedOver = true;
+      this.tipSide = Math.abs(this.excRoll) >= 0.08 ? Math.sign(this.excRoll) : 1;
+      this.rollAnimAngle = this.excRoll;
+      if (this.engineState !== 'off') {
+        this.engineState = 'off';
+        this.starterTimer = 0;
+        this.startupFlare = 0;
+        this.audio.triggerEngineShutdown();
+      }
+      if (this.environment.timberLogging.isHoldingLog()) {
+        this.environment.timberLogging.releaseHeldLog();
+        this.grappleClosed = false;
+      }
+      this.engineWearPct = Math.max(10, this.engineWearPct - 8.0);
+      this.hydraulicWearPct = Math.max(10, this.hydraulicWearPct - 8.5);
+      this.recentDamagedParts = ['engine', 'hydraulic'];
+      this.recentDamageTimer = 10.0;
+      this.audio.triggerImpactSound(1.0, 'rollover');
+      this.dustSystem.emitBurst(this.excX, this.excY + 0.6, this.excZ, 14, 1.3, 0.2, 1.3, 0.3, 1.7, 1.35, 0.5, 0.35);
+      this.setNotice(
+        `Ekskavator terguling! Rusak: Mesin (${Math.round(this.engineWearPct)}%) & Hidrolik (${Math.round(this.hydraulicWearPct)}%). Panggil Ekskavator Derek!`,
+        8.5,
+      );
+      this.saveCareerState();
+      this.emitTelemetry();
+      return;
+    }
 
     // Move Chase/Orbit target along with excavator translation when operating excavator
     if (this.vehicleControlMode === 'excavator' && (this.cameraMode === 'chase' || this.cameraMode === 'orbit')) {
@@ -1031,10 +1902,14 @@ export class SimulatorEngine {
       this.camera.position.z += dz;
     }
 
-    // 2. Hydraulic Arm Articulation (with subtle soil, 32-ton lift & physical self-collision stops)
+    // 2. Hydraulic Arm Articulation (with subtle soil, 32-ton lift, upgraded pump speed & physical self-collision stops)
     const resistSlowdown = 1 - this.digResistance * 0.07;
     const jackLoadSlowdown = this.chassisJack > 0.01 && isBoomPressingDown ? 0.68 : 1.0;
-    const payloadRatio = THREE.MathUtils.clamp(this.bucketLoadM3 / BUCKET_CAPACITY_M3, 0, 1);
+    const isGrappleEquipped = this.equippedBucketType === 'log_grapple';
+    const bucketCapacityM3 = this.getBucketCapacityM3();
+    const payloadRatio = isGrappleEquipped || bucketCapacityM3 <= 0.01
+      ? (this.environment.timberLogging.isHoldingLog() ? 0.45 : 0)
+      : THREE.MathUtils.clamp(this.bucketLoadM3 / bucketCapacityM3, 0, 1);
     const payloadLiftSlowdown = this.valveBoom > 0.02 ? 1 - payloadRatio * 0.22 : 1.0;
 
     const prevSwing = this.excavator.swingAngle;
@@ -1042,19 +1917,19 @@ export class SimulatorEngine {
     const prevStick = this.excavator.stickAngle;
     const prevBucket = this.excavator.bucketAngle;
 
-    const targetSwing = prevSwing + this.valveSwing * 0.92 * speedMult * dt;
+    const targetSwing = prevSwing + this.valveSwing * 0.92 * hydSpeedMult * dt;
     const targetBoom = THREE.MathUtils.clamp(
-      prevBoom - this.valveBoom * 0.65 * speedMult * resistSlowdown * jackLoadSlowdown * payloadLiftSlowdown * dt,
+      prevBoom - this.valveBoom * 0.65 * hydSpeedMult * resistSlowdown * jackLoadSlowdown * payloadLiftSlowdown * dt,
       -0.95,
-      0.88,
+      1.06,
     );
     const targetStick = THREE.MathUtils.clamp(
-      prevStick - this.valveStick * 0.85 * speedMult * resistSlowdown * dt,
-      -0.35,
-      1.16,
+      prevStick - this.valveStick * 0.85 * hydSpeedMult * resistSlowdown * dt,
+      -0.72,
+      1.18,
     );
     const targetBucket = THREE.MathUtils.clamp(
-      prevBucket - this.valveBucket * 1.28 * speedMult * resistSlowdown * dt,
+      prevBucket - this.valveBucket * 1.28 * hydSpeedMult * resistSlowdown * dt,
       -1.25,
       0.96,
     );
@@ -1073,13 +1948,31 @@ export class SimulatorEngine {
 
     this.applyChassisJackTransform();
 
-    // Sequential per-joint self-collision clamp (skip full-tree cylinder update until settled)
+    // Sequential per-joint self & environment obstacle collision clamp (blocks vehicles, buildings, boulders, drums & standing palms)
+    const checkArmEnv = !wasArmEnvBlocked;
+    const checkTurretEnv = !this.hasTurretEnvironmentCollision();
+    const armSpeedEstimate =
+      Math.abs(this.valveSwing) * 4.2 +
+      Math.abs(this.valveBoom) * 3.0 +
+      Math.abs(this.valveStick) * 2.8 +
+      Math.abs(this.valveBucket) * 2.4;
+
+    let armObstacleHitKind: ObstacleHitKind | null = null;
     let jointsDirty = false;
     if (targetSwing !== prevSwing) {
       this.excavator.swingAngle = targetSwing;
       this.excavator.applyJointAngles(false);
-      if (this.hasArmSelfCollision()) {
-        this.excavator.swingAngle = this.binaryResolveJoint(prevSwing, targetSwing, 0);
+      if (this.hasArmOrEnvironmentCollision(checkArmEnv, checkTurretEnv)) {
+        if (!armObstacleHitKind) {
+          armObstacleHitKind = this.findArmObstacleCollision() ?? (checkTurretEnv ? this.findTurretObstacleCollision() : null);
+        }
+        this.excavator.swingAngle = this.binaryResolveJoint(
+          prevSwing,
+          targetSwing,
+          0,
+          checkArmEnv,
+          checkTurretEnv,
+        );
       }
       jointsDirty = true;
     }
@@ -1087,8 +1980,17 @@ export class SimulatorEngine {
     if (targetBoom !== prevBoom) {
       this.excavator.boomAngle = targetBoom;
       this.excavator.applyJointAngles(false);
-      if (this.hasArmSelfCollision()) {
-        this.excavator.boomAngle = this.binaryResolveJoint(prevBoom, targetBoom, 1);
+      if (this.hasArmOrEnvironmentCollision(checkArmEnv, checkTurretEnv)) {
+        if (!armObstacleHitKind) {
+          armObstacleHitKind = this.findArmObstacleCollision() ?? (checkTurretEnv ? this.findTurretObstacleCollision() : null);
+        }
+        this.excavator.boomAngle = this.binaryResolveJoint(
+          prevBoom,
+          targetBoom,
+          1,
+          checkArmEnv,
+          checkTurretEnv,
+        );
       }
       jointsDirty = true;
     }
@@ -1096,8 +1998,17 @@ export class SimulatorEngine {
     if (targetStick !== prevStick) {
       this.excavator.stickAngle = targetStick;
       this.excavator.applyJointAngles(false);
-      if (this.hasArmSelfCollision()) {
-        this.excavator.stickAngle = this.binaryResolveJoint(prevStick, targetStick, 2);
+      if (this.hasArmOrEnvironmentCollision(checkArmEnv, checkTurretEnv)) {
+        if (!armObstacleHitKind) {
+          armObstacleHitKind = this.findArmObstacleCollision() ?? (checkTurretEnv ? this.findTurretObstacleCollision() : null);
+        }
+        this.excavator.stickAngle = this.binaryResolveJoint(
+          prevStick,
+          targetStick,
+          2,
+          checkArmEnv,
+          checkTurretEnv,
+        );
       }
       jointsDirty = true;
     }
@@ -1105,8 +2016,17 @@ export class SimulatorEngine {
     if (targetBucket !== prevBucket) {
       this.excavator.bucketAngle = targetBucket;
       this.excavator.applyJointAngles(false);
-      if (this.hasArmSelfCollision()) {
-        this.excavator.bucketAngle = this.binaryResolveJoint(prevBucket, targetBucket, 3);
+      if (this.hasArmOrEnvironmentCollision(checkArmEnv, checkTurretEnv)) {
+        if (!armObstacleHitKind) {
+          armObstacleHitKind = this.findArmObstacleCollision() ?? (checkTurretEnv ? this.findTurretObstacleCollision() : null);
+        }
+        this.excavator.bucketAngle = this.binaryResolveJoint(
+          prevBucket,
+          targetBucket,
+          3,
+          checkArmEnv,
+          checkTurretEnv,
+        );
       }
       jointsDirty = true;
     }
@@ -1129,11 +2049,56 @@ export class SimulatorEngine {
       this.hasPrevBelly = true;
     }
 
+    if (armObstacleHitKind) {
+      this.applyCollisionDamage(armObstacleHitKind, armSpeedEstimate, _teethPos.x, _teethPos.y, _teethPos.z);
+    }
+
+    // Oil Palm Replanting Physics (Tumbangkan -> Potong -> Cincang)
+    this.populateArmWorldPoints();
+    this.lastArmStrikeSpeed = armSpeedEstimate;
+    const palmRes = this.environment.palmPlantation.applyPushesAndStrikes(
+      dt,
+      elapsedSec,
+      this.excX,
+      this.excZ,
+      this.lastExcMoveSpeed,
+      _armPoints,
+      armSpeedEstimate,
+    );
+    if (palmRes.impactPos) {
+      this.audio.triggerImpactSound(
+        palmRes.mulchedNow > 0 || palmRes.cutNow > 0 ? 0.85 : 0.72,
+        'wood',
+      );
+      this.dustSystem.emitBurst(
+        palmRes.impactPos.x,
+        palmRes.impactPos.y + 0.2,
+        palmRes.impactPos.z,
+        8,
+        0.55,
+        0.1,
+        0.4,
+        0.2,
+        1.35,
+        1.05,
+        0.25,
+        0.38,
+      );
+      if (palmRes.felledNow > 0) {
+        this.setNotice('Pohon sawit tumbang! Pukul atau potong batangnya dengan bucket untuk memotong.');
+      } else if (palmRes.cutNow > 0) {
+        this.setNotice('Batang sawit terpotong menjadi log & pelepah! Cincang lagi untuk menghancurkan.');
+      } else if (palmRes.mulchedNow > 0) {
+        this.setNotice('Batang sawit selesai dicincang halus menjadi mulsa lahan!');
+      }
+    }
+
     const invDt = 1 / Math.max(dt, 0.001);
     const teethVelX = (_teethPos.x - _prevTeethPos.x) * invDt;
     const teethVelZ = (_teethPos.z - _prevTeethPos.z) * invDt;
     const teethDownSpeed = Math.max(0, (_prevTeethPos.y - _teethPos.y) * invDt);
     const horizTeethSpeed = Math.hypot(teethVelX, teethVelZ);
+    this.lastArmStrikeSpeed = Math.max(armSpeedEstimate, horizTeethSpeed, teethDownSpeed);
 
     const bellyVelX = (_bellyPos.x - _prevBellyPos.x) * invDt;
     const bellyVelZ = (_bellyPos.z - _prevBellyPos.z) * invDt;
@@ -1150,35 +2115,47 @@ export class SimulatorEngine {
     // Active digging happens when curling bucket (Keruk), pulling stick (Tarik), or sweeping teeth horizontally.
     // Diagonal downward boom + curl/pull still cuts smoothly into soft brown ground; pure downward boom press lifts the machine.
     const isActivelyCutting =
-      this.valveBucket < -0.04 || this.valveStick < -0.04 || horizTeethSpeed > 0.20;
-    const teethNearSoil = _teethPos.y <= groundAtTeeth + 0.22;
+      !isGrappleEquipped &&
+      (this.valveBucket < -0.04 || this.valveStick < -0.04 || horizTeethSpeed > 0.20);
+    const teethNearSoil = _teethPos.y <= groundAtTeeth + 0.25;
     let allowedTeethSink = -0.02;
     let allowedBellySink = -0.025;
 
-    if (teethNearSoil && isActivelyCutting && this.bucketLoadM3 < BUCKET_CAPACITY_M3) {
+    if (!isGrappleEquipped && teethNearSoil && isActivelyCutting && this.bucketLoadM3 < bucketCapacityM3) {
       const penetration = Math.max(0, groundAtTeeth - _teethPos.y);
       const worldBucketYaw = this.excYaw + this.excavator.swingAngle;
       const bucketFwdX = Math.sin(worldBucketYaw);
       const bucketFwdZ = Math.cos(worldBucketYaw);
+      const bSpec = BUCKET_TYPES[this.equippedBucketType];
       const res = this.terrain.excavateAt(
         _teethPos.x,
         _teethPos.z,
-        _teethPos.y - 0.34,
-        1.38,
-        BUCKET_CAPACITY_M3 - this.bucketLoadM3,
+        _teethPos.y - 0.50,
+        1.45,
+        bucketCapacityM3 - this.bucketLoadM3,
         bucketFwdX,
         bucketFwdZ,
+        this.getDigCutPowerMult(),
+        bSpec.halfWidthM,
+        bSpec.halfLengthM,
+        bSpec.toothGrooveScale,
       );
 
       if (res.volumeM3 > 0.0004) {
         dugVolumeThisStep = res.volumeM3;
         this.environment.syncGravelAt(_teethPos.x, _teethPos.z, 2.2, this.terrain);
-        this.bucketLoadM3 = Math.min(BUCKET_CAPACITY_M3, this.bucketLoadM3 + res.volumeM3);
+        this.bucketLoadM3 = Math.min(bucketCapacityM3, this.bucketLoadM3 + res.volumeM3);
         this.totalExcavatedM3 += res.volumeM3;
+        if (res.goldMinedM3 > 0) {
+          this.goldOreMinedM3 += res.goldMinedM3;
+        }
+        // Bucket teeth wear proportionally with excavated volume, ground hardness, and bucket armor
+        const rockWearMult = (1 + res.resistance * 2.5 + (res.goldMinedM3 > 0 ? 0.6 : 0)) * bSpec.wearMult;
+        this.teethWearPct = Math.max(0, this.teethWearPct - res.volumeM3 * 0.24 * rockWearMult);
         this.digResistance = res.resistance;
         activeDig = THREE.MathUtils.clamp(penetration * 1.4 + horizTeethSpeed * 0.25, 0.25, 1.0);
-        allowedTeethSink = 0.32;
-        allowedBellySink = 0.14;
+        allowedTeethSink = 0.46;
+        allowedBellySink = 0.22;
 
         // Spawn flying soil crumbs & pebbles while cutting
         if (Math.random() < 0.72) {
@@ -1251,6 +2228,11 @@ export class SimulatorEngine {
       this.measureGroundAnchor(this.excavator.bucketBottomRightAnchor, allowedBellySink);
       this.measureGroundAnchor(this.excavator.bucketBackAnchor, -0.025);
       this.measureGroundAnchor(this.excavator.bucketPivot, -0.03);
+      this.measureGroundAnchor(this.excavator.stickMidAnchor, -0.05);
+      this.measureGroundAnchor(this.excavator.stickUpperAnchor, -0.05);
+      this.measureGroundAnchor(this.excavator.stickPivot, -0.06);
+      this.measureGroundAnchor(this.excavator.boomMidAnchor, -0.06);
+      this.measureGroundAnchor(this.excavator.boomLowerAnchor, -0.06);
 
       if (this.contactMaxDepth > 0.0004) {
         touchedGround = true;
@@ -1390,7 +2372,9 @@ export class SimulatorEngine {
     this.jackingLoad = THREE.MathUtils.damp(this.jackingLoad, targetJackLoad, 8, dt);
 
     // Dumping occurs when bucket tilts open downward past spill threshold (-0.55 rad) or player holds Dump
-    const spillOpen = this.excavator.bucketAngle < -0.55 || (this.valveBucket > 0.25 && this.excavator.bucketAngle < -0.15);
+    const spillOpen =
+      !isGrappleEquipped &&
+      (this.excavator.bucketAngle < -0.55 || (this.valveBucket > 0.25 && this.excavator.bucketAngle < -0.15));
     if (spillOpen && this.bucketLoadM3 > 0.005 && _dumpPos.y > groundAfterContact + 0.15) {
       const pourRate = 1.45 * dt * (this.excavator.bucketAngle < -0.8 ? 1.5 : 0.9);
       const spilled = Math.min(this.bucketLoadM3, pourRate);
@@ -1415,32 +2399,69 @@ export class SimulatorEngine {
       }
 
       // Spawn physical falling soil clod particles carrying the poured volume
-      if (this.dumpAccumulator >= 0.055 || this.bucketLoadM3 <= 0.005) {
+      if (this.dumpAccumulator >= 0.032 || this.bucketLoadM3 <= 0.005) {
         const chunkVol = this.dumpAccumulator;
         this.dumpAccumulator = 0;
         this.terrain.spawnSoilParticle(
           _dumpPos.x + (Math.random() - 0.5) * 0.35,
           _dumpPos.y,
           _dumpPos.z + (Math.random() - 0.5) * 0.35,
-          (Math.random() - 0.5) * 0.9,
+          (Math.random() - 0.5) * 0.85,
           -0.6 - Math.random() * 0.7,
-          (Math.random() - 0.5) * 0.9,
+          (Math.random() - 0.5) * 0.85,
           chunkVol,
+          false,
+        );
+        // Extra crumbled earth & gravel flake for a dense visible pour stream
+        this.terrain.spawnSoilParticle(
+          _dumpPos.x + (Math.random() - 0.5) * 0.42,
+          _dumpPos.y - 0.05,
+          _dumpPos.z + (Math.random() - 0.5) * 0.42,
+          (Math.random() - 0.5) * 1.05,
+          -0.8 - Math.random() * 0.8,
+          (Math.random() - 0.5) * 1.05,
+          0,
           false,
         );
       }
     }
 
-    // Update bucket visual dirt mound
-    this.excavator.setDirtLoadRatio(this.bucketLoadM3 / BUCKET_CAPACITY_M3);
+    // Update bucket visual dirt mound OR hydraulic log grapple & timber haul physics
+    if (isGrappleEquipped) {
+      this.bucketLoadM3 = 0;
+      this.excavator.setDirtLoadRatio(0);
+    } else {
+      this.excavator.setDirtLoadRatio(bucketCapacityM3 > 0.01 ? this.bucketLoadM3 / bucketCapacityM3 : 0);
+    }
 
-    // Step falling particles, check Dump Truck cargo deposits & kick up landing dust
+    this.grappleAnimRatio = THREE.MathUtils.damp(this.grappleAnimRatio, this.grappleClosed ? 1 : 0, 12, dt);
+    this.excavator.setGrappleCloseRatio(this.grappleAnimRatio, this.environment.timberLogging.isHoldingLog());
+    this.excavator.grappleGrabAnchor.getWorldPosition(_grapplePos);
+    this.environment.timberLogging.update(
+      dt,
+      elapsedSec,
+      this.terrain,
+      _grapplePos,
+      this.excYaw + this.excavator.swingAngle,
+    );
+
+    // Step falling particles, deposit directly into Dump Truck bed mound & kick up landing dust
+    const truckTargetM3 = this.getTruckTargetM3();
     this.terrain.updateParticles(
       dt,
       (pos, vol) => {
-        if (this.environment.isInsideTruckBed(pos)) {
-          this.truckLoadedM3 = Math.min(TRUCK_TARGET_M3 + 2.0, this.truckLoadedM3 + vol);
-          this.environment.setTruckFillRatio(this.truckLoadedM3 / TRUCK_TARGET_M3);
+        const capacityLeft = Math.max(0, truckTargetM3 + 2.0 - this.truckLoadedM3);
+        const acceptVol = Math.min(vol, capacityLeft);
+        if (this.environment.catchFallingSoilInTruck(pos, acceptVol)) {
+          if (acceptVol > 0) {
+            this.truckLoadedM3 += acceptVol;
+            this.contractTruckProgressM3 += acceptVol;
+            this.dustSystem.emitBurst(pos.x, pos.y + 0.05, pos.z, 2, 0.28, 0, 0.22, 0, 0.72, 0.72, 0.22, 0.28);
+          }
+          return true;
+        }
+        if (this.environment.isInsideGoldTrommel(pos)) {
+          this.dustSystem.emitBurst(pos.x, pos.y + 0.1, pos.z, 3, 0.35, 0, 0.3, 0, 0.85, 0.85, 0.18, 0.2);
           return true;
         }
         return false;
@@ -1479,6 +2500,76 @@ export class SimulatorEngine {
       0,
       1,
     );
+
+    // 4a. Diesel Exhaust Plume Emission from Muffler Stack (Starter Crank, Idle, Digging/Drive Load & Engine Wear)
+    if (this.engineState !== 'off' && this.fuelLiters > 0.05) {
+      this.excavator.exhaustTipAnchor.getWorldPosition(_exhaustTipPos);
+      this.excavator.exhaustDirAnchor.getWorldPosition(_exhaustDir);
+      _exhaustDir.sub(_exhaustTipPos).normalize();
+
+      if (this.engineState === 'starting') {
+        // Rhythmic black diesel chug puffs while starter cranks
+        const crankPulse = Math.sin(elapsedSec * 28) > -0.15 ? 1.0 : 0.25;
+        this.exhaustSmokeAccum += dt * (18 * crankPulse);
+        while (this.exhaustSmokeAccum >= 1) {
+          this.exhaustSmokeAccum -= 1;
+          const ejectSpd = 1.85 + Math.random() * 0.85;
+          this.dustSystem.emitSmokePuff(
+            _exhaustTipPos.x + (Math.random() - 0.5) * 0.05,
+            _exhaustTipPos.y + 0.03,
+            _exhaustTipPos.z + (Math.random() - 0.5) * 0.05,
+            _exhaustDir.x * ejectSpd + (Math.random() - 0.5) * 0.45,
+            _exhaustDir.y * ejectSpd + 0.45 + Math.random() * 0.35,
+            _exhaustDir.z * ejectSpd + (Math.random() - 0.5) * 0.45,
+            0.18 + Math.random() * 0.06,
+            0.88 + Math.random() * 0.35,
+            1.25 + Math.random() * 0.45,
+            0.62 + Math.random() * 0.16,
+            0.92,
+          );
+        }
+      } else {
+        const exhaustLoad = THREE.MathUtils.clamp(
+          hydroLoad * 0.52 +
+            Math.abs(this.valveDrive) * 0.48 +
+            this.digSoundIntensity * 0.55 +
+            soilWeightLoad * 0.45 +
+            this.startupFlare * 0.9,
+          0,
+          1,
+        );
+        const wearSoot = THREE.MathUtils.clamp((85 - this.engineWearPct) / 70, 0, 0.45);
+        const soot = THREE.MathUtils.clamp(
+          exhaustLoad * 0.72 + wearSoot + (this.startupFlare > 0.06 ? 0.32 : 0),
+          0,
+          1,
+        );
+        const smokeRate = 9 + exhaustLoad * 24;
+        this.exhaustSmokeAccum += dt * smokeRate;
+
+        while (this.exhaustSmokeAccum >= 1) {
+          this.exhaustSmokeAccum -= 1;
+          const ejectSpd = 1.55 + exhaustLoad * 2.15 + Math.random() * 0.45;
+          const baseAlpha = 0.22 + exhaustLoad * 0.36 + wearSoot * 0.16;
+          this.dustSystem.emitSmokePuff(
+            _exhaustTipPos.x + (Math.random() - 0.5) * 0.04,
+            _exhaustTipPos.y + 0.02,
+            _exhaustTipPos.z + (Math.random() - 0.5) * 0.04,
+            _exhaustDir.x * ejectSpd + (Math.random() - 0.5) * (0.28 + exhaustLoad * 0.22),
+            _exhaustDir.y * ejectSpd + 0.35 + exhaustLoad * 0.35,
+            _exhaustDir.z * ejectSpd + (Math.random() - 0.5) * (0.28 + exhaustLoad * 0.22),
+            0.15 + exhaustLoad * 0.08,
+            0.78 + exhaustLoad * 0.55 + Math.random() * 0.28,
+            1.10 + exhaustLoad * 0.45 + Math.random() * 0.35,
+            Math.min(0.78, baseAlpha),
+            soot,
+          );
+        }
+      }
+    } else {
+      this.exhaustSmokeAccum = 0;
+    }
+
     this.digSoundIntensity = THREE.MathUtils.damp(this.digSoundIntensity, activeDig, 12, dt);
     if (this.vehicleControlMode === 'excavator') {
       this.audio.update(
@@ -1491,17 +2582,18 @@ export class SimulatorEngine {
         this.engineState,
       );
     } else {
-      const truckSpeedNorm = THREE.MathUtils.clamp(Math.abs(this.truckSpeed) / 9.5, 0, 1);
+      const maxTruckSpd = this.getTruckMaxSpeed();
+      const truckSpeedNorm = THREE.MathUtils.clamp(Math.abs(this.truckSpeed) / maxTruckSpd, 0, 1);
       const bedHydEffort =
         this.truckBedTilt > 0.05 && this.truckBedTilt < 0.65 ? 0.55 : 0;
       this.audio.update(
         dt,
         Math.max(truckSpeedNorm * 0.65, bedHydEffort),
-        this.truckSpeed / 9.5,
+        this.truckSpeed / maxTruckSpd,
         0,
         this.truckSpeed < -0.35,
-        THREE.MathUtils.clamp(this.truckLoadedM3 / TRUCK_TARGET_M3, 0, 1) * 0.75,
-        'running',
+        THREE.MathUtils.clamp(this.truckLoadedM3 / truckTargetM3, 0, 1) * 0.75,
+        this.fuelLiters > 0 ? 'running' : 'off',
       );
     }
   }
@@ -1513,35 +2605,41 @@ export class SimulatorEngine {
     let targetSteer = 0;
     let targetBedTilt = this.truckBedTilt;
     let isBraking = false;
+    const truckTargetM3 = this.getTruckTargetM3();
+    const truckMaxSpeed = this.getTruckMaxSpeed();
 
     if (this.vehicleControlMode === 'truck') {
       this.truckHaulState = 'manual';
-      const driveCmd = THREE.MathUtils.clamp(
-        this.keyboardInput.drive + this.virtualInput.drive,
-        -1,
-        1,
-      );
+      const canDriveFuel = this.fuelLiters > 0.05;
+      const driveCmd = canDriveFuel
+        ? THREE.MathUtils.clamp(this.keyboardInput.drive + this.virtualInput.drive, -1, 1)
+        : 0;
       const steerCmd = THREE.MathUtils.clamp(
         this.keyboardInput.steer + this.virtualInput.steer,
         -1,
         1,
       );
-      const bedCmd = THREE.MathUtils.clamp(
-        (this.keyboardInput.bucket > 0.1 || this.keyboardInput.boom > 0.1 ? 1 : 0) -
-          (this.keyboardInput.boom < -0.1 || this.keyboardInput.bucket < -0.1 ? 1 : 0) +
-          this.truckManualBedInput,
-        -1,
-        1,
-      );
+      const bedCmd = canDriveFuel
+        ? THREE.MathUtils.clamp(
+            (this.keyboardInput.bucket > 0.1 || this.keyboardInput.boom > 0.1 ? 1 : 0) -
+              (this.keyboardInput.boom < -0.1 || this.keyboardInput.bucket < -0.1 ? 1 : 0) +
+              this.truckManualBedInput,
+            -1,
+            1,
+          )
+        : 0;
 
-      targetSpeed = driveCmd > 0 ? driveCmd * 9.5 : driveCmd * 5.0;
+      targetSpeed = driveCmd > 0 ? driveCmd * truckMaxSpeed : driveCmd * (truckMaxSpeed * 0.52);
       targetSteer = steerCmd * 0.44;
-      isBraking = Math.abs(driveCmd) < 0.08 || (Math.sign(driveCmd) !== Math.sign(this.truckSpeed) && Math.abs(this.truckSpeed) > 0.5);
+      isBraking =
+        !canDriveFuel ||
+        Math.abs(driveCmd) < 0.08 ||
+        (Math.sign(driveCmd) !== Math.sign(this.truckSpeed) && Math.abs(this.truckSpeed) > 0.5);
       targetBedTilt = THREE.MathUtils.clamp(this.truckBedTilt + bedCmd * 0.55 * dt, 0, 0.72);
     } else if (this.truckHaulState === 'loading') {
       targetBedTilt = 0;
       isBraking = true;
-      if (this.truckLoadedM3 >= TRUCK_TARGET_M3 - 0.05) {
+      if (this.truckLoadedM3 >= truckTargetM3 - 0.05) {
         this.truckHaulState = 'full_ready';
         this.truckFullTimer = 1.8;
       }
@@ -1623,46 +2721,141 @@ export class SimulatorEngine {
       }
     }
 
+    // Forward yield check for automated Dump Truck hauling/returning so it brakes cleanly instead of ramming
+    if (this.truckHaulState === 'hauling_out' || this.truckHaulState === 'returning') {
+      setObb2D(_truckProbeObb, this.truckX, this.truckZ, this.truckYaw, 1.70, 3.8, 9.6);
+      setObb2D(_excChassisObb, this.excX, this.excZ, this.excYaw, 1.66, -2.35, 2.35);
+      setObb2D(
+        _excTurretObb,
+        this.excX,
+        this.excZ,
+        this.excYaw + this.excavator.swingAngle,
+        1.46,
+        -2.72,
+        1.58,
+      );
+      let autoBlocked =
+        solveObbOverlap2D(_truckProbeObb, _excChassisObb, _mtv) ||
+        solveObbOverlap2D(_truckProbeObb, _excTurretObb, _mtv) ||
+        solveObbOverlap2D(_truckProbeObb, _officeObb, _mtv);
+
+      if (!autoBlocked) {
+        this.populateArmWorldPoints();
+        for (let i = 0; i < _armPoints.length; i++) {
+          if (pointHitsObb3D(_armPoints[i], _truckProbeObb, this.truckY, 3.4, 0.25)) {
+            autoBlocked = true;
+            break;
+          }
+        }
+      }
+      if (!autoBlocked) {
+        const fleetColliders = this.environment.getFleetColliders();
+        for (let i = 0; i < fleetColliders.length; i++) {
+          const fc = fleetColliders[i];
+          setObb2D(_vehObb, fc.x, fc.z, fc.yaw, fc.halfW, fc.minL, fc.maxL);
+          if (solveObbOverlap2D(_truckProbeObb, _vehObb, _mtv)) {
+            autoBlocked = true;
+            break;
+          }
+        }
+      }
+      if (autoBlocked) {
+        targetSpeed = 0;
+        isBraking = true;
+      }
+    }
+
     // Smooth acceleration, steering, and hydraulic bed tilt
-    this.truckSpeed = THREE.MathUtils.damp(this.truckSpeed, targetSpeed, isBraking ? 6.5 : 3.8, dt);
+    this.truckSpeed = THREE.MathUtils.damp(this.truckSpeed, targetSpeed, isBraking ? 7.5 : 3.8, dt);
     this.truckSteer = THREE.MathUtils.damp(this.truckSteer, targetSteer, 8.5, dt);
     this.truckBedTilt = THREE.MathUtils.damp(this.truckBedTilt, targetBedTilt, 3.2, dt);
 
-    // Bicycle-model steering locomotion
-    if (Math.abs(this.truckSpeed) > 0.04) {
+    // Bicycle-model steering locomotion + solid OBB & arm collision against Excavator, Site Office & Fleet
+    const prevTruckYaw = this.truckYaw;
+    const prevTruckSpeed = Math.abs(this.truckSpeed);
+    const wasArmHitTruck = this.hasArmHitDumpTruck();
+    let truckHitKind: ObstacleHitKind | null = null;
+
+    if (Math.abs(this.truckSpeed) > 0.015) {
       const turnRate = (this.truckSpeed / 4.6) * Math.tan(this.truckSteer);
       this.truckYaw += turnRate * dt;
       this.truckX += Math.sin(this.truckYaw) * this.truckSpeed * dt;
       this.truckZ += Math.cos(this.truckYaw) * this.truckSpeed * dt;
 
-      this.truckX = THREE.MathUtils.clamp(this.truckX, -66, 66);
-      this.truckZ = THREE.MathUtils.clamp(this.truckZ, -66, 66);
+      this.truckX = THREE.MathUtils.clamp(this.truckX, -112, 112);
+      this.truckZ = THREE.MathUtils.clamp(this.truckZ, -112, 112);
 
-      // Soft collision with Excavator, Site Office & Project Fleet
-      const dExc = Math.hypot(this.truckX - this.excX, this.truckZ - this.excZ);
-      if (dExc < 5.3) {
-        const push = (5.3 - dExc) / Math.max(dExc, 0.01);
-        this.truckX += (this.truckX - this.excX) * push;
-        this.truckZ += (this.truckZ - this.excZ) * push;
-        this.truckSpeed *= 0.35;
-      }
-      const dOff = Math.hypot(this.truckX + 24, this.truckZ + 4);
-      if (dOff < 5.8) {
-        const push = (5.8 - dOff) / Math.max(dOff, 0.01);
-        this.truckX += (this.truckX + 24) * push;
-        this.truckZ += (this.truckZ + 4) * push;
-      }
-      const obstacles = this.environment.getVehicleObstacles();
-      for (let i = 0; i < obstacles.length; i++) {
-        const obs = obstacles[i];
-        const dx = this.truckX - obs.x;
-        const dz = this.truckZ - obs.z;
-        const d = Math.hypot(dx, dz);
-        if (d < obs.radius + 1.0) {
-          const push = (obs.radius + 1.0 - d) / Math.max(d, 0.01);
-          this.truckX += dx * push;
-          this.truckZ += dz * push;
+      // Exact multi-pass OBB SAT collision against Excavator Undercarriage, Turret, Site Office & Fleet Vehicles
+      setObb2D(_excChassisObb, this.excX, this.excZ, this.excYaw, 1.66, -2.35, 2.35);
+      setObb2D(
+        _excTurretObb,
+        this.excX,
+        this.excZ,
+        this.excYaw + this.excavator.swingAngle,
+        1.46,
+        -2.72,
+        1.58,
+      );
+      const fleetColliders = this.environment.getFleetColliders();
+      const travelX = Math.sin(this.truckYaw) * Math.sign(this.truckSpeed);
+      const travelZ = Math.cos(this.truckYaw) * Math.sign(this.truckSpeed);
+
+      for (let pass = 0; pass < 3; pass++) {
+        setObb2D(_truckObb, this.truckX, this.truckZ, this.truckYaw, 1.58, -4.12, 4.40);
+        if (solveObbOverlap2D(_truckObb, _excChassisObb, _mtv)) {
+          this.truckX += _mtv.x;
+          this.truckZ += _mtv.z;
+          this.truckSpeed = _mtv.x * travelX + _mtv.z * travelZ < -0.001 ? 0 : this.truckSpeed * 0.65;
+          truckHitKind = 'vehicle';
         }
+        setObb2D(_truckObb, this.truckX, this.truckZ, this.truckYaw, 1.58, -4.12, 4.40);
+        if (solveObbOverlap2D(_truckObb, _excTurretObb, _mtv)) {
+          this.truckX += _mtv.x;
+          this.truckZ += _mtv.z;
+          this.truckSpeed = _mtv.x * travelX + _mtv.z * travelZ < -0.001 ? 0 : this.truckSpeed * 0.65;
+          truckHitKind = 'vehicle';
+        }
+        setObb2D(_truckObb, this.truckX, this.truckZ, this.truckYaw, 1.58, -4.12, 4.40);
+        if (solveObbOverlap2D(_truckObb, _officeObb, _mtv)) {
+          this.truckX += _mtv.x;
+          this.truckZ += _mtv.z;
+          this.truckSpeed = _mtv.x * travelX + _mtv.z * travelZ < -0.001 ? 0 : this.truckSpeed * 0.65;
+          truckHitKind = truckHitKind ?? 'building';
+        }
+        for (let i = 0; i < fleetColliders.length; i++) {
+          const fc = fleetColliders[i];
+          setObb2D(_vehObb, fc.x, fc.z, fc.yaw, fc.halfW, fc.minL, fc.maxL);
+          setObb2D(_truckObb, this.truckX, this.truckZ, this.truckYaw, 1.58, -4.12, 4.40);
+          if (solveObbOverlap2D(_truckObb, _vehObb, _mtv)) {
+            this.truckX += _mtv.x;
+            this.truckZ += _mtv.z;
+            this.truckSpeed = _mtv.x * travelX + _mtv.z * travelZ < -0.001 ? 0 : this.truckSpeed * 0.65;
+            truckHitKind = 'vehicle';
+          }
+        }
+      }
+
+      // Hard anti-tunneling safety check: revert if wedged and still intersecting any solid vehicle/office
+      setObb2D(_truckObb, this.truckX, this.truckZ, this.truckYaw, 1.58, -4.12, 4.40);
+      let stillOverlapped =
+        solveObbOverlap2D(_truckObb, _excChassisObb, _mtv) ||
+        solveObbOverlap2D(_truckObb, _excTurretObb, _mtv) ||
+        solveObbOverlap2D(_truckObb, _officeObb, _mtv);
+      if (!stillOverlapped) {
+        for (let i = 0; i < fleetColliders.length; i++) {
+          const fc = fleetColliders[i];
+          setObb2D(_vehObb, fc.x, fc.z, fc.yaw, fc.halfW, fc.minL, fc.maxL);
+          if (solveObbOverlap2D(_truckObb, _vehObb, _mtv)) {
+            stillOverlapped = true;
+            break;
+          }
+        }
+      }
+      if (stillOverlapped) {
+        this.truckX = prevX;
+        this.truckZ = prevZ;
+        this.truckYaw = prevTruckYaw;
+        this.truckSpeed = 0;
       }
     }
 
@@ -1697,13 +2890,34 @@ export class SimulatorEngine {
     this.environment.dumpTruckGroup.position.set(this.truckX, this.truckY, this.truckZ);
     this.environment.dumpTruckGroup.rotation.set(this.truckPitch, this.truckYaw, this.truckRoll);
 
+    // Block Dump Truck from driving into excavator's lowered boom, stick, or bucket
+    if (prevTruckSpeed > 0.04 && !wasArmHitTruck && this.hasArmHitDumpTruck()) {
+      this.truckX = prevX;
+      this.truckZ = prevZ;
+      this.truckYaw = prevTruckYaw;
+      this.truckSpeed = 0;
+      this.environment.dumpTruckGroup.position.set(this.truckX, this.truckY, this.truckZ);
+      this.environment.dumpTruckGroup.rotation.set(this.truckPitch, this.truckYaw, this.truckRoll);
+      truckHitKind = 'vehicle';
+    }
+
+    if (truckHitKind && prevTruckSpeed >= 0.32) {
+      if (this.vehicleControlMode === 'truck') {
+        this.applyCollisionDamage(truckHitKind, prevTruckSpeed * 0.72, this.truckX, this.truckY + 1.1, this.truckZ);
+      } else if (this.collisionSoundCooldown <= 0) {
+        this.collisionSoundCooldown = 0.32;
+        this.audio.triggerImpactSound(THREE.MathUtils.clamp(prevTruckSpeed * 0.2, 0.45, 0.95), 'metal');
+        this.dustSystem.emitBurst(this.truckX, this.truckY + 0.9, this.truckZ, 5, 0.5, 0.1, 0.4, 0.15, 1.0, 0.85, 0.2, 0.25);
+      }
+    }
+
     // Pour dirt out the tailgate whenever bed tilts up with payload inside
     if (this.truckBedTilt > 0.34 && this.truckLoadedM3 > 0.02) {
       const pourRate = 3.2 * dt * THREE.MathUtils.clamp((this.truckBedTilt - 0.32) / 0.35, 0.3, 1.4);
       const poured = Math.min(this.truckLoadedM3, pourRate);
       this.truckLoadedM3 -= poured;
       this.truckTipAccum += poured;
-      this.environment.setTruckFillRatio(this.truckLoadedM3 / TRUCK_TARGET_M3);
+      this.environment.setTruckFillRatio(this.truckLoadedM3 / truckTargetM3);
 
       this.environment.dumpTruck.getDumpTailWorldPos(_dumpPos);
       if (Math.random() < 0.65) {
@@ -1912,10 +3126,124 @@ export class SimulatorEngine {
     this.controls.update();
   }
 
+  private evaluateActiveContract(contract: WorkContract): {
+    progressPct: number;
+    completed: boolean;
+    metricText: string;
+  } {
+    const truckTargetM3 = this.getTruckTargetM3();
+    if (contract.kind === 'quarry_trench') {
+      const progressPct = this.terrain.evaluateTrenchProgress();
+      return {
+        progressPct,
+        completed: progressPct >= 88,
+        metricText: `${progressPct}% parit`,
+      };
+    }
+    if (contract.kind === 'quarry_haul') {
+      const effectiveM3 = Math.max(this.truckLoadedM3, this.contractTruckProgressM3);
+      const loadsSinceStart = Math.max(0, this.truckDeliveredLoads - this.contractStartLoads);
+      const completed = loadsSinceStart >= 1 || effectiveM3 >= truckTargetM3 - 0.05;
+      const progressPct = completed
+        ? 100
+        : Math.min(100, Math.round((effectiveM3 / truckTargetM3) * 100));
+      return {
+        progressPct,
+        completed,
+        metricText: `${Math.min(truckTargetM3, effectiveM3).toFixed(1)} / ${truckTargetM3.toFixed(1)} m³`,
+      };
+    }
+    if (contract.kind === 'quarry_grading') {
+      const progressPct = this.terrain.evaluateGradingProgress();
+      return {
+        progressPct,
+        completed: progressPct >= 88,
+        metricText: `${progressPct}% rata`,
+      };
+    }
+    if (contract.kind === 'quarry_basin') {
+      const progressPct = this.terrain.evaluateBasinProgress();
+      return {
+        progressPct,
+        completed: progressPct >= 85,
+        metricText: `${progressPct}% kolam`,
+      };
+    }
+    if (contract.kind === 'quarry_embankment') {
+      const progressPct = this.terrain.evaluateEmbankmentProgress();
+      return {
+        progressPct,
+        completed: progressPct >= 85,
+        metricText: `${progressPct}% tanggul`,
+      };
+    }
+    if (contract.kind === 'quarry_convoy') {
+      const targetLoads = contract.targetAmount;
+      const doneLoads = Math.max(0, this.truckDeliveredLoads - this.contractStartLoads);
+      const partialLoad = Math.min(1, this.truckLoadedM3 / truckTargetM3) * 0.85;
+      const progressPct = Math.min(
+        100,
+        Math.round(((doneLoads + (doneLoads >= targetLoads ? 0 : partialLoad)) / targetLoads) * 100),
+      );
+      return {
+        progressPct,
+        completed: doneLoads >= targetLoads,
+        metricText: `${Math.min(targetLoads, doneLoads)}/${targetLoads} rit · ${this.truckLoadedM3.toFixed(1)} m³`,
+      };
+    }
+    if (contract.kind === 'logging_haul' || contract.kind === 'logging_bulk') {
+      const targetLogs = contract.targetAmount;
+      const deliveredSinceStart = Math.max(
+        0,
+        this.environment.timberLogging.getTotalLogsDelivered() - this.contractStartLogsDelivered,
+      );
+      const progressPct = Math.min(100, Math.round((deliveredSinceStart / targetLogs) * 100));
+      return {
+        progressPct,
+        completed: deliveredSinceStart >= targetLogs,
+        metricText: `${Math.min(targetLogs, deliveredSinceStart)} / ${targetLogs} kayu`,
+      };
+    }
+    if (contract.kind === 'palm_fell') {
+      const targetPalms = contract.targetAmount;
+      const counts = this.environment.palmPlantation.getProgressCounts();
+      const done = Math.max(0, counts.felledOrMore - this.contractStartPalmsFelled);
+      const progressPct = Math.min(100, Math.round((done / targetPalms) * 100));
+      return {
+        progressPct,
+        completed: done >= targetPalms,
+        metricText: `${Math.min(targetPalms, done)} / ${targetPalms} sawit tumbang`,
+      };
+    }
+    if (contract.kind === 'palm_process') {
+      const targetPalms = contract.targetAmount;
+      const counts = this.environment.palmPlantation.getProgressCounts();
+      const done = Math.max(0, counts.mulched - this.contractStartPalmsProcessed);
+      const progressPct = Math.min(100, Math.round((done / targetPalms) * 100));
+      return {
+        progressPct,
+        completed: done >= targetPalms,
+        metricText: `${Math.min(targetPalms, done)} / ${targetPalms} tercincang`,
+      };
+    }
+    // gold_extract or gold_bulk
+    const targetGoldM3 = contract.targetAmount;
+    const goldSinceStart = Math.max(0, this.goldOreMinedM3 - this.contractStartGoldM3);
+    const progressPct = Math.min(100, Math.round((goldSinceStart / targetGoldM3) * 100));
+    return {
+      progressPct,
+      completed: goldSinceStart >= targetGoldM3,
+      metricText: `${goldSinceStart.toFixed(1)} / ${targetGoldM3.toFixed(1)} m³ Emas`,
+    };
+  }
+
   private emitTelemetry(): void {
     this.excavator.bucketTeethAnchor.getWorldPosition(_teethPos);
     const groundAtTeeth = this.terrain.getHeightAt(_teethPos.x, _teethPos.z);
     const digDepthM = Math.max(0, groundAtTeeth - _teethPos.y);
+    const bucketCapacityM3 = this.getBucketCapacityM3();
+    const truckTargetM3 = this.getTruckTargetM3();
+    const fuelCapacityLiters = this.getFuelCapacityLiters();
 
     const hydroLoad = Math.min(
       1,
@@ -1927,7 +3255,12 @@ export class SimulatorEngine {
         this.jackingLoad,
       ),
     );
-    const payloadRatio = THREE.MathUtils.clamp(this.bucketLoadM3 / BUCKET_CAPACITY_M3, 0, 1);
+    const payloadRatio =
+      bucketCapacityM3 > 0.01
+        ? THREE.MathUtils.clamp(this.bucketLoadM3 / bucketCapacityM3, 0, 1)
+        : this.environment.timberLogging.isHoldingLog()
+          ? 0.45
+          : 0;
     const liftEffort = Math.min(
       1,
       Math.max(0, this.valveBoom) * 1.05 +
@@ -1941,13 +3274,14 @@ export class SimulatorEngine {
       0,
       1,
     );
+    const rpmUpgradeMult = 1 + (this.upgrades.engineLevel - 1) * 0.08;
     const engineRpm =
       this.engineState === 'off'
         ? 0
         : this.engineState === 'starting'
           ? Math.round(285 + Math.sin(performance.now() * 0.04) * 45)
           : Math.round(
-              850 +
+              (850 +
                 Math.min(
                   1.16,
                   hydroLoad * 0.58 +
@@ -1955,44 +3289,22 @@ export class SimulatorEngine {
                     soilWeightLoad * 0.52 +
                     this.startupFlare * 0.42,
                 ) *
-                  1250,
+                  1250) *
+                rpmUpgradeMult,
             );
     const hydraulicBar =
       this.engineState === 'off'
         ? 0
         : this.engineState === 'starting'
           ? 14
-          : Math.round(45 + hydroLoad * 215 + soilWeightLoad * 90);
+          : Math.round(
+              (45 + hydroLoad * 215 + soilWeightLoad * 90) *
+                (0.75 + 0.25 * (this.hydraulicWearPct / 100)) *
+                (1 + (this.upgrades.hydraulicLevel - 1) * 0.08),
+            );
 
-    let missionProgressPct = 0;
-    let missionCompleted = false;
-    let missionMetricText = `${this.totalExcavatedM3.toFixed(1)} m³`;
-
-    if (this.activeMission === 'sandbox') {
-      const def = MISSIONS[0];
-      missionProgressPct = Math.min(100, Math.round((this.totalExcavatedM3 / def.targetAmount) * 100));
-      missionCompleted = this.totalExcavatedM3 >= def.targetAmount;
-      missionMetricText = `${this.totalExcavatedM3.toFixed(1)} / ${def.targetAmount} m³`;
-    } else if (this.activeMission === 'trench') {
-      missionProgressPct = this.terrain.evaluateTrenchProgress();
-      missionCompleted = missionProgressPct >= 88;
-      missionMetricText = `${missionProgressPct}%`;
-    } else if (this.activeMission === 'truck') {
-      const effectivePct =
-        this.truckDeliveredLoads >= 1
-          ? 100
-          : Math.min(100, Math.round((this.truckLoadedM3 / TRUCK_TARGET_M3) * 100));
-      missionProgressPct = effectivePct;
-      missionCompleted = this.truckDeliveredLoads >= 1 || this.truckLoadedM3 >= TRUCK_TARGET_M3;
-      missionMetricText =
-        this.truckDeliveredLoads > 0
-          ? `${this.truckLoadedM3.toFixed(1)} / ${TRUCK_TARGET_M3.toFixed(1)} m³ · ${this.truckDeliveredLoads} rit`
-          : `${this.truckLoadedM3.toFixed(1)} / ${TRUCK_TARGET_M3.toFixed(1)} m³`;
-    } else if (this.activeMission === 'grading') {
-      missionProgressPct = this.terrain.evaluateGradingProgress();
-      missionCompleted = missionProgressPct >= 88;
-      missionMetricText = `${missionProgressPct}%`;
-    }
+    const activeContract = this.getActiveContract();
+    const evalContract = this.evaluateActiveContract(activeContract);
 
     const slopeDeg = Math.round(
       THREE.MathUtils.radToDeg(
@@ -2005,18 +3317,27 @@ export class SimulatorEngine {
     const activeSpeedKmh =
       this.vehicleControlMode === 'truck'
         ? Math.abs(this.truckSpeed) * 3.6
-        : Math.abs(this.valveDrive * 5.2);
+        : Math.abs(this.valveDrive * 5.2 * this.getEnginePowerMult());
 
-    this.onTelemetry({
+    const conditionPct = Math.round(
+      (this.engineWearPct + this.hydraulicWearPct + this.teethWearPct) / 3,
+    );
+    const fuelPct = Math.round((this.fuelLiters / fuelCapacityLiters) * 100);
+    const enginePerfPct = Math.round(this.getEnginePowerMult() * 100);
+
+      const palmCounts = this.environment.palmPlantation.getProgressCounts();
+      this.onTelemetry({
       bucketLoadM3: this.bucketLoadM3,
-      bucketCapacityM3: BUCKET_CAPACITY_M3,
+      bucketCapacityM3,
       totalExcavatedM3: this.totalExcavatedM3,
       truckLoadedM3: this.truckLoadedM3,
-      truckTargetM3: TRUCK_TARGET_M3,
+      truckTargetM3,
       digDepthM,
       engineRpm:
         this.vehicleControlMode === 'truck'
-          ? Math.round(900 + (Math.abs(this.truckSpeed) / 9.5) * 1450)
+          ? this.fuelLiters > 0
+            ? Math.round(900 + (Math.abs(this.truckSpeed) / this.getTruckMaxSpeed()) * 1450)
+            : 0
           : engineRpm,
       hydraulicBar,
       boomAngleDeg: Math.round(THREE.MathUtils.radToDeg(this.excavator.boomAngle)),
@@ -2025,9 +3346,6 @@ export class SimulatorEngine {
       swingAngleDeg: Math.round(((THREE.MathUtils.radToDeg(this.excavator.swingAngle) % 360) + 360) % 360),
       groundSlopeDeg: slopeDeg,
       soilTypeLabel: this.currentSoilType,
-      missionProgressPct,
-      missionCompleted,
-      missionMetricText,
       speedKmh: activeSpeedKmh,
       cabDoorOpen: this.cabDoorOpen,
       workLightsOn: this.excavator.getWorkLights(),
@@ -2036,6 +3354,42 @@ export class SimulatorEngine {
       vehicleControlMode: this.vehicleControlMode,
       truckHaulState: this.truckHaulState,
       truckDeliveredLoads: this.truckDeliveredLoads,
+      goldOreMinedM3: this.goldOreMinedM3,
+      moneyRp: this.moneyRp,
+      fuelPct,
+      fuelLiters: this.fuelLiters,
+      fuelCapacityLiters,
+      conditionPct,
+      engineWearPct: Math.round(this.engineWearPct),
+      hydraulicWearPct: Math.round(this.hydraulicWearPct),
+      teethWearPct: Math.round(this.teethWearPct),
+      enginePerfPct,
+      upgrades: this.upgrades,
+      equippedBucketType: this.equippedBucketType,
+      unlockedBucketTypes: this.unlockedBucketTypes,
+      activeContractId: this.activeContractId,
+      contractProgressPct: evalContract.progressPct,
+      contractCompleted: evalContract.completed,
+      contractMetricText: evalContract.metricText,
+      contractsCompletedCount: this.contractsCompletedCount,
+      grappleClosed: this.grappleClosed,
+      holdingLog: this.environment.timberLogging.isHoldingLog(),
+      logsLoadedCount: this.environment.timberLogging.getLogsOnTruckCount(),
+      logsTargetCount:
+        activeContract.kind === 'logging_haul' || activeContract.kind === 'logging_bulk'
+          ? activeContract.targetAmount
+          : 6,
+      palmsFelledCount: palmCounts.felledOrMore,
+      palmsProcessedCount: palmCounts.mulched,
+      palmsTargetCount:
+        activeContract.kind === 'palm_fell' || activeContract.kind === 'palm_process'
+          ? activeContract.targetAmount
+          : 5,
+      isTippedOver: this.isTippedOver,
+      rescueCostRp: TIP_RESCUE_COST_RP,
+      workersInjuredCount: this.environment.getInjuredWorkersCount(),
+      lastNoticeText: this.lastNoticeText,
+      recentDamagedParts: this.recentDamagedParts,
     });
   }
 
@@ -2075,7 +3429,13 @@ export class SimulatorEngine {
     }
   }
 
-  private binaryResolveJoint(safeVal: number, targetVal: number, jointIdx: 0 | 1 | 2 | 3): number {
+  private binaryResolveJoint(
+    safeVal: number,
+    targetVal: number,
+    jointIdx: 0 | 1 | 2 | 3,
+    checkArmVeh: boolean,
+    checkTurretVeh: boolean,
+  ): number {
     let lo = 0;
     let hi = 1;
     let best = safeVal;
@@ -2088,7 +3448,7 @@ export class SimulatorEngine {
       else this.excavator.bucketAngle = cand;
       this.excavator.applyJointAngles(false);
 
-      if (this.hasArmSelfCollision()) {
+      if (this.hasArmOrEnvironmentCollision(checkArmVeh, checkTurretVeh)) {
         hi = mid;
       } else {
         lo = mid;
@@ -2101,6 +3461,325 @@ export class SimulatorEngine {
     else this.excavator.bucketAngle = best;
     this.excavator.applyJointAngles(false);
     return best;
+  }
+
+  private populateArmWorldPoints(): void {
+    this.excavator.bucketTeethAnchor.getWorldPosition(_armPoints[0]);
+    this.excavator.bucketTeethLeftAnchor.getWorldPosition(_armPoints[1]);
+    this.excavator.bucketTeethRightAnchor.getWorldPosition(_armPoints[2]);
+    this.excavator.bucketBottomAnchor.getWorldPosition(_armPoints[3]);
+    this.excavator.bucketBottomLeftAnchor.getWorldPosition(_armPoints[4]);
+    this.excavator.bucketBottomRightAnchor.getWorldPosition(_armPoints[5]);
+    this.excavator.bucketBackAnchor.getWorldPosition(_armPoints[6]);
+    this.excavator.bucketPivot.getWorldPosition(_armPoints[7]);
+    this.excavator.stickMidAnchor.getWorldPosition(_armPoints[8]);
+    this.excavator.stickUpperAnchor.getWorldPosition(_armPoints[9]);
+    this.excavator.stickPivot.getWorldPosition(_armPoints[10]);
+    this.excavator.boomMidAnchor.getWorldPosition(_armPoints[11]);
+    this.excavator.boomLowerAnchor.getWorldPosition(_armPoints[12]);
+  }
+
+  private pushOutCircleObstacle(cx: number, cz: number, minDist: number): boolean {
+    const dx = this.excX - cx;
+    const dz = this.excZ - cz;
+    const dist = Math.hypot(dx, dz);
+    if (dist < minDist) {
+      const push = (minDist - dist) / Math.max(dist, 0.01);
+      this.excX += dx * push;
+      this.excZ += dz * push;
+      return true;
+    }
+    return false;
+  }
+
+  private solveObbForExcavator(targetObb: Obb2D): boolean {
+    let hit = false;
+    setObb2D(_excChassisObb, this.excX, this.excZ, this.excYaw, 1.66, -2.35, 2.35);
+    if (solveObbOverlap2D(_excChassisObb, targetObb, _mtv)) {
+      this.excX += _mtv.x;
+      this.excZ += _mtv.z;
+      hit = true;
+    }
+    setObb2D(
+      _excTurretObb,
+      this.excX,
+      this.excZ,
+      this.excYaw + this.excavator.swingAngle,
+      1.46,
+      -2.72,
+      1.58,
+    );
+    if (solveObbOverlap2D(_excTurretObb, targetObb, _mtv)) {
+      this.excX += _mtv.x;
+      this.excZ += _mtv.z;
+      hit = true;
+    }
+    return hit;
+  }
+
+  private resolveExcavatorBodyCollisions(): ObstacleHitKind | null {
+    setObb2D(_truckObb, this.truckX, this.truckZ, this.truckYaw, 1.58, -4.12, 4.40);
+    const fleetColliders = this.environment.getFleetColliders();
+    const highwayTrucks = this.environment.getHighwayTruckColliders();
+    const buildings = this.environment.getStaticBuildingColliders();
+    const boulders = this.environment.boulderObstacles;
+    const palms = this.environment.getStandingPalmObstacles();
+    const drums = this.environment.getFuelDrumCenters();
+
+    let hitKind: ObstacleHitKind | null = null;
+
+    for (let pass = 0; pass < 3; pass++) {
+      if (this.solveObbForExcavator(_truckObb)) {
+        hitKind = 'vehicle';
+      }
+      if (this.solveObbForExcavator(_officeObb)) {
+        hitKind = hitKind ?? 'building';
+      }
+      for (let i = 0; i < fleetColliders.length; i++) {
+        const fc = fleetColliders[i];
+        setObb2D(_vehObb, fc.x, fc.z, fc.yaw, fc.halfW, fc.minL, fc.maxL);
+        if (this.solveObbForExcavator(_vehObb)) hitKind = 'vehicle';
+      }
+      for (let i = 0; i < highwayTrucks.length; i++) {
+        const ht = highwayTrucks[i];
+        setObb2D(_vehObb, ht.x, ht.z, ht.yaw, ht.halfW, ht.minL, ht.maxL);
+        if (this.solveObbForExcavator(_vehObb)) hitKind = 'vehicle';
+      }
+      for (let i = 0; i < buildings.length; i++) {
+        const b = buildings[i];
+        if (b.maxY > 2.2) {
+          setObb2D(_vehObb, b.x, b.z, b.yaw, b.halfW, b.minL, b.maxL);
+          if (this.solveObbForExcavator(_vehObb)) hitKind = hitKind ?? 'building';
+        }
+      }
+      for (let i = 0; i < boulders.length; i++) {
+        const bo = boulders[i];
+        if (this.pushOutCircleObstacle(bo.x, bo.z, bo.radius + 1.62)) {
+          hitKind = hitKind ?? 'boulder';
+        }
+      }
+      for (let i = 0; i < palms.length; i++) {
+        const p = palms[i];
+        if (this.pushOutCircleObstacle(p.x, p.z, p.radius + 1.62)) {
+          hitKind = hitKind ?? 'palm';
+        }
+      }
+      for (let i = 0; i < drums.length; i++) {
+        const d = drums[i];
+        if (this.pushOutCircleObstacle(d.x, d.z, 0.44 + 1.56)) {
+          hitKind = hitKind ?? 'drum';
+        }
+      }
+    }
+    return hitKind;
+  }
+
+  private hasBodyEnvironmentCollision(): boolean {
+    setObb2D(_excChassisObb, this.excX, this.excZ, this.excYaw, 1.66, -2.35, 2.35);
+    setObb2D(
+      _excTurretObb,
+      this.excX,
+      this.excZ,
+      this.excYaw + this.excavator.swingAngle,
+      1.46,
+      -2.72,
+      1.58,
+    );
+    setObb2D(_truckObb, this.truckX, this.truckZ, this.truckYaw, 1.58, -4.12, 4.40);
+    if (
+      solveObbOverlap2D(_excChassisObb, _truckObb, _mtv) ||
+      solveObbOverlap2D(_excChassisObb, _officeObb, _mtv) ||
+      solveObbOverlap2D(_excTurretObb, _truckObb, _mtv) ||
+      solveObbOverlap2D(_excTurretObb, _officeObb, _mtv)
+    ) {
+      return true;
+    }
+    const fleetColliders = this.environment.getFleetColliders();
+    for (let i = 0; i < fleetColliders.length; i++) {
+      const fc = fleetColliders[i];
+      setObb2D(_vehObb, fc.x, fc.z, fc.yaw, fc.halfW, fc.minL, fc.maxL);
+      if (solveObbOverlap2D(_excChassisObb, _vehObb, _mtv) || solveObbOverlap2D(_excTurretObb, _vehObb, _mtv)) {
+        return true;
+      }
+    }
+    const highwayTrucks = this.environment.getHighwayTruckColliders();
+    for (let i = 0; i < highwayTrucks.length; i++) {
+      const ht = highwayTrucks[i];
+      setObb2D(_vehObb, ht.x, ht.z, ht.yaw, ht.halfW, ht.minL, ht.maxL);
+      if (solveObbOverlap2D(_excChassisObb, _vehObb, _mtv) || solveObbOverlap2D(_excTurretObb, _vehObb, _mtv)) {
+        return true;
+      }
+    }
+    const buildings = this.environment.getStaticBuildingColliders();
+    for (let i = 0; i < buildings.length; i++) {
+      const b = buildings[i];
+      if (b.maxY <= 2.2) continue;
+      setObb2D(_vehObb, b.x, b.z, b.yaw, b.halfW, b.minL, b.maxL);
+      if (solveObbOverlap2D(_excChassisObb, _vehObb, _mtv) || solveObbOverlap2D(_excTurretObb, _vehObb, _mtv)) {
+        return true;
+      }
+    }
+    const boulders = this.environment.boulderObstacles;
+    for (let i = 0; i < boulders.length; i++) {
+      const bo = boulders[i];
+      if (Math.hypot(this.excX - bo.x, this.excZ - bo.z) < bo.radius + 1.54) {
+        return true;
+      }
+    }
+    const drums = this.environment.getFuelDrumCenters();
+    for (let i = 0; i < drums.length; i++) {
+      const d = drums[i];
+      if (Math.hypot(this.excX - d.x, this.excZ - d.z) < 0.42 + 1.52) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private findArmObstacleCollision(): ObstacleHitKind | null {
+    this.populateArmWorldPoints();
+    const officeY = this.terrain.getHeightAt(-24, -4);
+    for (let i = 0; i < _armPoints.length; i++) {
+      const pad = i < 8 ? 0.16 : i < 10 ? 0.24 : 0.30;
+      const hit = this.environment.pointHitsObstacleKind(_armPoints[i], pad);
+      if (hit) return hit;
+      if (pointHitsObb3D(_armPoints[i], _officeObb, officeY, 3.0, pad)) {
+        return 'building';
+      }
+    }
+    return null;
+  }
+
+  private hasArmHitDumpTruck(): boolean {
+    this.populateArmWorldPoints();
+    for (let i = 0; i < 8; i++) {
+      if (this.environment.dumpTruck.pointHitsTruck(_armPoints[i], 0.16)) return true;
+    }
+    for (let i = 8; i < 10; i++) {
+      if (this.environment.dumpTruck.pointHitsTruck(_armPoints[i], 0.24)) return true;
+    }
+    for (let i = 10; i < 13; i++) {
+      if (this.environment.dumpTruck.pointHitsTruck(_armPoints[i], 0.30)) return true;
+    }
+    return false;
+  }
+
+  private findTurretObstacleCollision(): ObstacleHitKind | null {
+    setObb2D(
+      _excTurretObb,
+      this.excX,
+      this.excZ,
+      this.excYaw + this.excavator.swingAngle,
+      1.46,
+      -2.72,
+      1.58,
+    );
+    setObb2D(_truckObb, this.truckX, this.truckZ, this.truckYaw, 1.58, -4.12, 4.40);
+    if (solveObbOverlap2D(_excTurretObb, _truckObb, _mtv)) return 'vehicle';
+    if (solveObbOverlap2D(_excTurretObb, _officeObb, _mtv)) return 'building';
+    const fleetColliders = this.environment.getFleetColliders();
+    for (let i = 0; i < fleetColliders.length; i++) {
+      const fc = fleetColliders[i];
+      setObb2D(_vehObb, fc.x, fc.z, fc.yaw, fc.halfW, fc.minL, fc.maxL);
+      if (solveObbOverlap2D(_excTurretObb, _vehObb, _mtv)) return 'vehicle';
+    }
+    const highwayTrucks = this.environment.getHighwayTruckColliders();
+    for (let i = 0; i < highwayTrucks.length; i++) {
+      const ht = highwayTrucks[i];
+      setObb2D(_vehObb, ht.x, ht.z, ht.yaw, ht.halfW, ht.minL, ht.maxL);
+      if (solveObbOverlap2D(_excTurretObb, _vehObb, _mtv)) return 'vehicle';
+    }
+    const buildings = this.environment.getStaticBuildingColliders();
+    for (let i = 0; i < buildings.length; i++) {
+      const b = buildings[i];
+      if (b.maxY <= 2.2) continue;
+      setObb2D(_vehObb, b.x, b.z, b.yaw, b.halfW, b.minL, b.maxL);
+      if (solveObbOverlap2D(_excTurretObb, _vehObb, _mtv)) return 'building';
+    }
+    return null;
+  }
+
+  private hasTurretEnvironmentCollision(): boolean {
+    return this.findTurretObstacleCollision() !== null;
+  }
+
+  private hasArmOrEnvironmentCollision(checkArmEnv: boolean, checkTurretEnv: boolean): boolean {
+    if (this.hasArmSelfCollision()) return true;
+    if (checkTurretEnv && this.hasTurretEnvironmentCollision()) return true;
+    if (checkArmEnv && this.findArmObstacleCollision() !== null) return true;
+    return false;
+  }
+
+  private applyCollisionDamage(
+    kind: ObstacleHitKind,
+    impactSpeed: number,
+    cx: number,
+    cy: number,
+    cz: number,
+  ): void {
+    if (impactSpeed < 0.14) return;
+
+    const soundKind =
+      kind === 'boulder' ? 'stone' : kind === 'palm' ? 'wood' : 'metal';
+
+    // Always play impact sound cleanly even inside damage-cooldown window
+    if (this.collisionSoundCooldown <= 0) {
+      this.collisionSoundCooldown = 0.28;
+      this.audio.triggerImpactSound(
+        THREE.MathUtils.clamp(0.42 + impactSpeed * 0.28, 0.42, 1.15),
+        soundKind,
+      );
+      this.dustSystem.emitBurst(cx, cy, cz, 7, 0.5, 0.1, 0.4, 0.15, 1.1, 0.9, 0.2, 0.3);
+    }
+
+    if (kind === 'palm') return;
+    if (impactSpeed < 0.35 || this.collisionDamageCooldown > 0) return;
+
+    const sev = THREE.MathUtils.clamp(impactSpeed * 0.55, 0.75, 1.85);
+    const damagedList: ('engine' | 'hydraulic' | 'teeth')[] = [];
+
+    if (kind === 'vehicle') {
+      this.engineWearPct = Math.max(5, this.engineWearPct - 2.4 * sev);
+      this.hydraulicWearPct = Math.max(5, this.hydraulicWearPct - 2.0 * sev);
+      this.teethWearPct = Math.max(5, this.teethWearPct - 1.2 * sev);
+      damagedList.push('engine', 'hydraulic', 'teeth');
+      this.setNotice(
+        `Tabrakan kendaraan! Komponen rusak: Mesin (${Math.round(this.engineWearPct)}%), Hidrolik (${Math.round(this.hydraulicWearPct)}%), Gigi Sekop (${Math.round(this.teethWearPct)}%).`,
+        6.5,
+      );
+    } else if (kind === 'building') {
+      this.engineWearPct = Math.max(5, this.engineWearPct - 2.0 * sev);
+      this.hydraulicWearPct = Math.max(5, this.hydraulicWearPct - 2.2 * sev);
+      damagedList.push('engine', 'hydraulic');
+      this.setNotice(
+        `Menabrak bangunan/properti! Komponen rusak: Mesin (${Math.round(this.engineWearPct)}%), Hidrolik (${Math.round(this.hydraulicWearPct)}%).`,
+        6.5,
+      );
+    } else if (kind === 'drum') {
+      this.engineWearPct = Math.max(5, this.engineWearPct - 2.5 * sev);
+      this.teethWearPct = Math.max(5, this.teethWearPct - 1.6 * sev);
+      damagedList.push('engine', 'teeth');
+      this.setNotice(
+        `Menabrak drum BBM proyek! Komponen rusak: Mesin (${Math.round(this.engineWearPct)}%), Gigi Sekop (${Math.round(this.teethWearPct)}%).`,
+        6.5,
+      );
+    } else {
+      // boulder
+      if (impactSpeed < 0.58) return;
+      this.teethWearPct = Math.max(5, this.teethWearPct - 1.8 * sev);
+      this.hydraulicWearPct = Math.max(5, this.hydraulicWearPct - 1.4 * sev);
+      damagedList.push('teeth', 'hydraulic');
+      this.setNotice(
+        `Benturan batu besar! Komponen rusak: Gigi Sekop (${Math.round(this.teethWearPct)}%), Hidrolik (${Math.round(this.hydraulicWearPct)}%).`,
+        6.0,
+      );
+    }
+
+    this.recentDamagedParts = damagedList;
+    this.recentDamageTimer = 9.0;
+    this.collisionDamageCooldown = 1.65;
+    this.saveCareerState();
+    this.emitTelemetry();
   }
 
   private hasArmSelfCollision(): boolean {
@@ -2179,6 +3858,7 @@ export class SimulatorEngine {
     this.controls.dispose();
     this.excavator.dispose();
     this.terrain.dispose();
+    this.trackMarks.dispose();
     this.dustSystem.dispose();
     this.environment.dispose();
     this.materials.dispose();

@@ -2,12 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { SimulatorEngine } from './sim/SimulatorEngine';
 import { SimulatorHUD } from './components/SimulatorHUD';
 import {
+  BucketTypeId,
   CameraMode,
   HydraulicInputState,
   HydraulicSpeedMode,
-  MissionId,
+  TIP_RESCUE_COST_RP,
   TelemetrySnapshot,
   TimeOfDay,
+  UpgradeKey,
+  WORK_CONTRACTS,
 } from './types/simulator';
 
 const INITIAL_TELEMETRY: TelemetrySnapshot = {
@@ -24,10 +27,7 @@ const INITIAL_TELEMETRY: TelemetrySnapshot = {
   bucketAngleDeg: -20,
   swingAngleDeg: 0,
   groundSlopeDeg: 0,
-  soilTypeLabel: 'Tanah Coklat Gembur',
-  missionProgressPct: 0,
-  missionCompleted: false,
-  missionMetricText: '0.0 / 25 m³',
+  soilTypeLabel: 'Tanah Merah Gembur',
   speedKmh: 0,
   cabDoorOpen: false,
   workLightsOn: true,
@@ -36,6 +36,41 @@ const INITIAL_TELEMETRY: TelemetrySnapshot = {
   vehicleControlMode: 'excavator',
   truckHaulState: 'loading',
   truckDeliveredLoads: 0,
+  goldOreMinedM3: 0,
+  moneyRp: 350000,
+  fuelPct: 86,
+  fuelLiters: 155,
+  fuelCapacityLiters: 180,
+  conditionPct: 95,
+  engineWearPct: 95,
+  hydraulicWearPct: 96,
+  teethWearPct: 94,
+  enginePerfPct: 98,
+  upgrades: {
+    engineLevel: 1,
+    hydraulicLevel: 1,
+    bucketLevel: 1,
+    tankLevel: 1,
+  },
+  equippedBucketType: 'standard',
+  unlockedBucketTypes: ['standard', 'log_grapple'],
+  grappleClosed: false,
+  holdingLog: false,
+  logsLoadedCount: 0,
+  logsTargetCount: 4,
+  palmsFelledCount: 0,
+  palmsProcessedCount: 0,
+  palmsTargetCount: 5,
+  isTippedOver: false,
+  rescueCostRp: TIP_RESCUE_COST_RP,
+  workersInjuredCount: 0,
+  activeContractId: WORK_CONTRACTS[0].id,
+  contractProgressPct: 0,
+  contractCompleted: false,
+  contractMetricText: '0% parit',
+  contractsCompletedCount: 0,
+  lastNoticeText: '',
+  recentDamagedParts: [],
 };
 
 const EMPTY_INPUT: HydraulicInputState = {
@@ -55,7 +90,6 @@ export default function App() {
   const keysPressedRef = useRef<Record<string, boolean>>({});
 
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>(INITIAL_TELEMETRY);
-  const [activeMission, setActiveMission] = useState<MissionId>('sandbox');
   const [cameraMode, setCameraMode] = useState<CameraMode>('chase');
   const [speedMode, setSpeedMode] = useState<HydraulicSpeedMode>('standard');
   const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>('daylight');
@@ -161,6 +195,8 @@ export default function App() {
         engine.toggleEngineStarter();
       } else if (e.code === 'KeyT') {
         engine.toggleVehicleControl();
+      } else if (e.code === 'Space') {
+        engine.toggleGrappleClamp();
       }
 
       syncKeyboardInputs();
@@ -192,13 +228,36 @@ export default function App() {
     };
   }, [syncKeyboardInputs]);
 
-  const handleSelectMission = (id: MissionId) => {
-    setActiveMission(id);
-    engineRef.current?.setMission(id);
+  const handleSelectContract = (contractId: string) => {
+    engineRef.current?.selectContract(contractId, true);
   };
 
-  const handleTeleportMission = () => {
-    engineRef.current?.teleportToMissionZone(activeMission);
+  const handleClaimContractReward = () => {
+    engineRef.current?.claimContractReward();
+  };
+
+  const handleTeleportContract = () => {
+    engineRef.current?.teleportToActiveContract();
+  };
+
+  const handleBuyFuel = (mode: 'partial' | 'full') => {
+    engineRef.current?.buyFuel(mode);
+  };
+
+  const handleBuyEmergencyFuel = () => {
+    engineRef.current?.buyFreeEmergencyFuel();
+  };
+
+  const handleBuySparepart = (partId: 'teeth' | 'hydraulic' | 'engine' | 'full_overhaul') => {
+    engineRef.current?.buySparepartService(partId);
+  };
+
+  const handleBuyUpgrade = (key: UpgradeKey) => {
+    engineRef.current?.buyUpgrade(key);
+  };
+
+  const handleSelectOrBuyBucket = (bucketType: BucketTypeId) => {
+    engineRef.current?.selectOrBuyBucketType(bucketType);
   };
 
   const handleCameraMode = (mode: CameraMode) => {
@@ -301,7 +360,6 @@ export default function App() {
       {/* Clean Floating & Collapsible Simulator HUD */}
       <SimulatorHUD
         telemetry={telemetry}
-        activeMission={activeMission}
         cameraMode={cameraMode}
         speedMode={speedMode}
         timeOfDay={timeOfDay}
@@ -312,8 +370,14 @@ export default function App() {
         muted={muted}
         hudCollapsed={hudCollapsed}
         inputMirror={inputMirror}
-        onSelectMission={handleSelectMission}
-        onTeleportMission={handleTeleportMission}
+        onSelectContract={handleSelectContract}
+        onClaimContractReward={handleClaimContractReward}
+        onTeleportContract={handleTeleportContract}
+        onBuyFuel={handleBuyFuel}
+        onBuyEmergencyFuel={handleBuyEmergencyFuel}
+        onBuySparepart={handleBuySparepart}
+        onBuyUpgrade={handleBuyUpgrade}
+        onSelectOrBuyBucket={handleSelectOrBuyBucket}
         onCameraMode={handleCameraMode}
         onSpeedMode={handleSpeedMode}
         onTimeOfDay={handleTimeOfDay}
@@ -322,6 +386,8 @@ export default function App() {
         onToggleWiper={handleToggleWiper}
         onToggleStarter={handleToggleStarter}
         onToggleVehicleControl={handleToggleVehicleControl}
+        onToggleGrapple={() => engineRef.current?.toggleGrappleClamp()}
+        onRescueExcavator={() => engineRef.current?.rescueTippedExcavator()}
         onTruckBedDump={handleTruckBedDump}
         onToggleMute={handleToggleMute}
         onResetPose={() => engineRef.current?.resetExcavatorPose()}

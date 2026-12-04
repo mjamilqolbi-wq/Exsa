@@ -40,6 +40,30 @@ export interface MaterialLibrary {
   operatorSuit: THREE.MeshStandardMaterial;
   safetyHelmet: THREE.MeshStandardMaterial;
   brassFitting: THREE.MeshStandardMaterial;
+  terracottaRoof: THREE.MeshStandardMaterial;
+  corrugatedZinc: THREE.MeshStandardMaterial;
+  woodTimber: THREE.MeshStandardMaterial;
+  plasterCream: THREE.MeshStandardMaterial;
+  plasterSage: THREE.MeshStandardMaterial;
+  brickWainscot: THREE.MeshStandardMaterial;
+  villageLampGlow: THREE.MeshStandardMaterial;
+  safetyBanner: THREE.MeshStandardMaterial;
+  flagMerahPutih: THREE.MeshStandardMaterial;
+  asphaltRoad: THREE.MeshStandardMaterial;
+  roadSignYellow: THREE.MeshStandardMaterial;
+  goldMetal: THREE.MeshPhysicalMaterial;
+  quartzRock: THREE.MeshStandardMaterial;
+  goldSignBoard: THREE.MeshStandardMaterial;
+  trackImprint: THREE.MeshStandardMaterial;
+  logBark: THREE.MeshStandardMaterial;
+  logCutEnd: THREE.MeshStandardMaterial;
+  loggingSignBoard: THREE.MeshStandardMaterial;
+  palmBark: THREE.MeshStandardMaterial;
+  palmFrondGreen: THREE.MeshStandardMaterial;
+  palmFruitBunch: THREE.MeshStandardMaterial;
+  palmCutWood: THREE.MeshStandardMaterial;
+  palmMulchMat: THREE.MeshStandardMaterial;
+  palmSignBoard: THREE.MeshStandardMaterial;
   dispose: () => void;
 }
 
@@ -348,6 +372,456 @@ function createContactShadowTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+function createTerracottaRoofTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#9c3d20';
+  ctx.fillRect(0, 0, 256, 256);
+
+  let seed = 8191;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+
+  for (let row = 0; row < 8; row++) {
+    const y = row * 32;
+    for (let col = 0; col < 8; col++) {
+      const x = col * 32;
+      const v = Math.floor((rand() - 0.5) * 26);
+      ctx.fillStyle = `rgb(${156 + v}, ${62 + Math.floor(v * 0.5)}, ${32 + Math.floor(v * 0.35)})`;
+      ctx.fillRect(x + 1, y + 1, 30, 30);
+      ctx.fillStyle = 'rgba(42, 16, 8, 0.35)';
+      ctx.fillRect(x, y + 28, 32, 4);
+      ctx.fillStyle = 'rgba(224, 122, 82, 0.22)';
+      ctx.fillRect(x + 3, y + 2, 10, 24);
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(3, 2);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createCorrugatedZincTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#738290';
+  ctx.fillRect(0, 0, 256, 256);
+
+  for (let x = 0; x < 256; x += 16) {
+    ctx.fillStyle = '#53606c';
+    ctx.fillRect(x, 0, 7, 256);
+    ctx.fillStyle = '#9aa8b6';
+    ctx.fillRect(x + 7, 0, 5, 256);
+  }
+  // Subtle tropical rain rust streaks
+  ctx.fillStyle = 'rgba(138, 68, 32, 0.22)';
+  ctx.fillRect(24, 140, 44, 116);
+  ctx.fillRect(148, 170, 56, 86);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(3, 2);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createSafetyBannerTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 160;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(0, 0, 512, 160);
+
+  ctx.fillStyle = '#dc2626';
+  ctx.fillRect(0, 0, 512, 26);
+  ctx.fillStyle = '#0f766e';
+  ctx.fillRect(0, 134, 512, 26);
+
+  ctx.strokeStyle = '#dc2626';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(8, 30, 496, 100);
+
+  ctx.fillStyle = '#0f172a';
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 28px sans-serif';
+  ctx.fillText('UTAMAKAN KESELAMATAN KERJA', 256, 74);
+  ctx.fillStyle = '#b91c1c';
+  ctx.font = 'bold 20px sans-serif';
+  ctx.fillText('GUNAKAN HELM, ROMPI & SEPATU PROYEK', 256, 110);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createIndonesianFlagTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 160;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#dc2626';
+  ctx.fillRect(0, 0, 256, 80);
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(0, 80, 256, 80);
+  // Subtle fabric fold shading
+  const grad = ctx.createLinearGradient(0, 0, 256, 0);
+  grad.addColorStop(0, 'rgba(0,0,0,0.08)');
+  grad.addColorStop(0.5, 'rgba(255,255,255,0.08)');
+  grad.addColorStop(1, 'rgba(0,0,0,0.12)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 256, 160);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createAsphaltRoadTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 512;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#30343b';
+  ctx.fillRect(0, 0, 512, 512);
+
+  let seed = 6543;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+
+  // Asphalt mineral aggregate grain
+  for (let i = 0; i < 6200; i++) {
+    const x = rand() * 512;
+    const y = rand() * 512;
+    const s = 1 + rand() * 2;
+    const g = Math.floor(38 + rand() * 34);
+    ctx.fillStyle = `rgb(${g}, ${g + 2}, ${g + 5})`;
+    ctx.fillRect(x, y, s, s);
+  }
+
+  // Subtle dark wheel wear tracks in both lanes
+  ctx.fillStyle = 'rgba(15, 17, 22, 0.22)';
+  ctx.fillRect(92, 0, 48, 512);
+  ctx.fillRect(168, 0, 48, 512);
+  ctx.fillRect(296, 0, 48, 512);
+  ctx.fillRect(372, 0, 48, 512);
+
+  // Crisp solid white road edge lines
+  ctx.fillStyle = '#e5e7eb';
+  ctx.fillRect(22, 0, 12, 512);
+  ctx.fillRect(478, 0, 12, 512);
+
+  // Indonesian National Road dashed yellow center line (Marka Jalan Kuning)
+  ctx.fillStyle = '#facc15';
+  for (let y = 24; y < 512; y += 128) {
+    ctx.fillRect(250, y, 12, 72);
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(1, 28);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createRoadSignTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#facc15';
+  ctx.fillRect(0, 0, 256, 256);
+
+  ctx.strokeStyle = '#18181b';
+  ctx.lineWidth = 14;
+  ctx.strokeRect(12, 12, 232, 232);
+
+  ctx.fillStyle = '#18181b';
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 34px sans-serif';
+  ctx.fillText('HATI-HATI', 128, 94);
+  ctx.font = 'bold 26px sans-serif';
+  ctx.fillText('KENDARAAN', 128, 146);
+  ctx.fillText('PROYEK', 128, 186);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createGoldSignBoardTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#18181b';
+  ctx.fillRect(0, 0, 512, 256);
+
+  ctx.strokeStyle = '#f59e0b';
+  ctx.lineWidth = 12;
+  ctx.strokeRect(10, 10, 492, 236);
+
+  ctx.fillStyle = '#facc15';
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 38px sans-serif';
+  ctx.fillText('ZONA TAMBANG EMAS', 256, 98);
+
+  ctx.fillStyle = '#fef3c7';
+  ctx.font = 'bold 26px sans-serif';
+  ctx.fillText('BUKIT GUNUNG TIMUR', 256, 150);
+
+  ctx.fillStyle = '#f59e0b';
+  ctx.font = 'bold 20px sans-serif';
+  ctx.fillText('WAJIB APD · HATI-HATI ALAT BERAT', 256, 202);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createTrackImprintTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, 256, 256);
+
+  // Soft pressed earth bed footprint
+  const sideGrad = ctx.createLinearGradient(0, 0, 256, 0);
+  sideGrad.addColorStop(0.0, 'rgba(54, 30, 14, 0)');
+  sideGrad.addColorStop(0.14, 'rgba(54, 30, 14, 0.55)');
+  sideGrad.addColorStop(0.5, 'rgba(42, 22, 10, 0.72)');
+  sideGrad.addColorStop(0.86, 'rgba(54, 30, 14, 0.55)');
+  sideGrad.addColorStop(1.0, 'rgba(54, 30, 14, 0)');
+  ctx.fillStyle = sideGrad;
+  ctx.fillRect(10, 8, 236, 240);
+
+  // Crisp triple steel grouser tread bar indentations per stamp tile
+  const cleatYs = [28, 106, 184];
+  for (const cy of cleatYs) {
+    // Deep pressed dark groove
+    ctx.fillStyle = 'rgba(26, 13, 6, 0.88)';
+    ctx.fillRect(24, cy, 208, 22);
+    // Slightly compacted damp ridge highlight right beside groove
+    ctx.fillStyle = 'rgba(92, 54, 26, 0.42)';
+    ctx.fillRect(26, cy + 22, 204, 12);
+    // Center track chain link pin indent
+    ctx.fillStyle = 'rgba(22, 11, 5, 0.62)';
+    ctx.fillRect(108, cy + 28, 40, 18);
+  }
+
+  // Feather top & bottom ends smoothly
+  ctx.globalCompositeOperation = 'destination-in';
+  const vGrad = ctx.createLinearGradient(0, 0, 0, 256);
+  vGrad.addColorStop(0.0, 'rgba(0,0,0,0)');
+  vGrad.addColorStop(0.12, 'rgba(0,0,0,1)');
+  vGrad.addColorStop(0.88, 'rgba(0,0,0,1)');
+  vGrad.addColorStop(1.0, 'rgba(0,0,0,0)');
+  ctx.fillStyle = vGrad;
+  ctx.fillRect(0, 0, 256, 256);
+  ctx.globalCompositeOperation = 'source-over';
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createLogBarkTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#5a3a22';
+  ctx.fillRect(0, 0, 512, 256);
+
+  let seed = 8219;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+
+  for (let i = 0; i < 420; i++) {
+    const x = rand() * 512;
+    const y = rand() * 256;
+    const w = 18 + rand() * 76;
+    const h = 2 + rand() * 7;
+    const tone = rand();
+    ctx.fillStyle =
+      tone < 0.35
+        ? 'rgba(38, 22, 11, 0.72)'
+        : tone < 0.75
+          ? 'rgba(116, 78, 46, 0.45)'
+          : 'rgba(66, 86, 40, 0.25)';
+    ctx.fillRect(x, y, w, h);
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createLogCutEndTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#ddb37a';
+  ctx.fillRect(0, 0, 256, 256);
+
+  // Outer bark rim
+  ctx.strokeStyle = '#4e311c';
+  ctx.lineWidth = 18;
+  ctx.beginPath();
+  ctx.arc(128, 128, 118, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Heartwood center glow
+  const rGrad = ctx.createRadialGradient(128, 128, 8, 128, 128, 112);
+  rGrad.addColorStop(0.0, '#b97e45');
+  rGrad.addColorStop(0.55, '#d6a468');
+  rGrad.addColorStop(0.85, '#e6c38d');
+  rGrad.addColorStop(1.0, '#c6955a');
+  ctx.fillStyle = rGrad;
+  ctx.beginPath();
+  ctx.arc(128, 128, 110, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Concentric annual growth rings
+  for (let r = 10; r < 108; r += 7) {
+    ctx.strokeStyle = r % 14 === 0 ? 'rgba(120, 74, 34, 0.42)' : 'rgba(145, 95, 48, 0.25)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(128, 128, r, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Natural radial seasoning cracks
+  ctx.strokeStyle = 'rgba(72, 42, 18, 0.48)';
+  ctx.lineWidth = 2.2;
+  [0.3, 2.2, 4.4].forEach((a) => {
+    ctx.beginPath();
+    ctx.moveTo(128, 128);
+    ctx.lineTo(128 + Math.cos(a) * 68, 128 + Math.sin(a) * 68);
+    ctx.stroke();
+  });
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createLoggingSignBoardTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#14532d';
+  ctx.fillRect(0, 0, 512, 256);
+
+  ctx.strokeStyle = '#facc15';
+  ctx.lineWidth = 12;
+  ctx.strokeRect(10, 10, 492, 236);
+
+  ctx.fillStyle = '#fde047';
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 36px sans-serif';
+  ctx.fillText('ZONA LOGGING KAYU', 256, 94);
+
+  ctx.fillStyle = '#ecfdf5';
+  ctx.font = 'bold 25px sans-serif';
+  ctx.fillText('MUAT KAYU KE TRUK TIMBER', 256, 146);
+
+  ctx.fillStyle = '#86efac';
+  ctx.font = 'bold 20px sans-serif';
+  ctx.fillText('GUNAKAN PENJEPIT KAYU (SPASI)', 256, 198);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createPalmBarkTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#4e3c2c';
+  ctx.fillRect(0, 0, 256, 256);
+
+  // Characteristic diamond frond-base scars on Indonesian oil palm (kelapa sawit) trunks
+  const rows = 10;
+  const cols = 6;
+  const rowH = 256 / rows;
+  const colW = 256 / cols;
+  for (let r = 0; r < rows; r++) {
+    const offset = (r % 2) * (colW * 0.5);
+    for (let c = -1; c <= cols; c++) {
+      const cx = c * colW + offset;
+      const cy = r * rowH + rowH * 0.5;
+      ctx.fillStyle = (r + c) % 2 === 0 ? '#654f3a' : '#3d2e20';
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - rowH * 0.44);
+      ctx.lineTo(cx + colW * 0.45, cy);
+      ctx.lineTo(cx, cy + rowH * 0.34);
+      ctx.lineTo(cx - colW * 0.45, cy);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#291d12';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(1, 3);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createPalmSignBoardTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 192;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#14532d';
+  ctx.fillRect(0, 0, 512, 192);
+  ctx.strokeStyle = '#facc15';
+  ctx.lineWidth = 10;
+  ctx.strokeRect(8, 8, 496, 176);
+
+  ctx.fillStyle = '#fef08a';
+  ctx.font = 'bold 34px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('KEBUN SAWIT REPLANTING', 256, 68);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 22px system-ui, sans-serif';
+  ctx.fillText('TUMBANGKAN · POTONG · CINCANG', 256, 114);
+  ctx.fillStyle = '#bbf7d0';
+  ctx.font = 'bold 18px system-ui, sans-serif';
+  ctx.fillText('ZONA LAND CLEARING NUSANTARA', 256, 152);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 export function createMaterialLibrary(
   renderer: THREE.WebGLRenderer,
   isSoftwareGl: boolean,
@@ -382,6 +856,45 @@ export function createMaterialLibrary(
   trackTex.anisotropy = maxAniso;
 
   const shadowTex = createContactShadowTexture();
+
+  const terracottaTex = createTerracottaRoofTexture();
+  terracottaTex.anisotropy = maxAniso;
+
+  const zincTex = createCorrugatedZincTexture();
+  zincTex.anisotropy = maxAniso;
+
+  const bannerTex = createSafetyBannerTexture();
+  bannerTex.anisotropy = maxAniso;
+
+  const flagTex = createIndonesianFlagTexture();
+  flagTex.anisotropy = maxAniso;
+
+  const asphaltTex = createAsphaltRoadTexture();
+  asphaltTex.anisotropy = maxAniso;
+
+  const goldSignTex = createGoldSignBoardTexture();
+  goldSignTex.anisotropy = maxAniso;
+
+  const roadSignTex = createRoadSignTexture();
+  roadSignTex.anisotropy = maxAniso;
+
+  const trackImprintTex = createTrackImprintTexture();
+  trackImprintTex.anisotropy = maxAniso;
+
+  const logBarkTex = createLogBarkTexture();
+  logBarkTex.anisotropy = maxAniso;
+
+  const logCutEndTex = createLogCutEndTexture();
+  logCutEndTex.anisotropy = maxAniso;
+
+  const loggingSignTex = createLoggingSignBoardTexture();
+  loggingSignTex.anisotropy = maxAniso;
+
+  const palmBarkTex = createPalmBarkTexture();
+  palmBarkTex.anisotropy = maxAniso;
+
+  const palmSignTex = createPalmSignBoardTexture();
+  palmSignTex.anisotropy = maxAniso;
 
   const yellowPaint = new THREE.MeshPhysicalMaterial({
     color: 0xeb9f05,
@@ -550,11 +1063,11 @@ export function createMaterialLibrary(
   });
 
   const rockMaterial = new THREE.MeshStandardMaterial({
-    color: 0x766454,
+    color: 0x5c5852,
     bumpMap: soilBump,
-    bumpScale: 0.1,
-    roughness: 0.9,
-    metalness: 0.06,
+    bumpScale: 0.12,
+    roughness: 0.92,
+    metalness: 0.08,
     flatShading: true,
   });
 
@@ -656,6 +1169,184 @@ export function createMaterialLibrary(
     metalness: 0.85,
   });
 
+  const terracottaRoof = new THREE.MeshStandardMaterial({
+    map: terracottaTex,
+    roughness: 0.86,
+    metalness: 0.04,
+  });
+
+  const corrugatedZinc = new THREE.MeshStandardMaterial({
+    map: zincTex,
+    roughness: 0.48,
+    metalness: 0.65,
+  });
+
+  const woodTimber = new THREE.MeshStandardMaterial({
+    color: 0x6f4a2e,
+    bumpMap: soilBump,
+    bumpScale: 0.04,
+    roughness: 0.86,
+    metalness: 0.03,
+  });
+
+  const plasterCream = new THREE.MeshStandardMaterial({
+    color: 0xece3cf,
+    roughness: 0.90,
+    metalness: 0.02,
+  });
+
+  const plasterSage = new THREE.MeshStandardMaterial({
+    color: 0xcbe0cb,
+    roughness: 0.88,
+    metalness: 0.02,
+  });
+
+  const brickWainscot = new THREE.MeshStandardMaterial({
+    color: 0x8d432e,
+    bumpMap: soilBump,
+    bumpScale: 0.06,
+    roughness: 0.92,
+    metalness: 0.04,
+  });
+
+  const villageLampGlow = new THREE.MeshStandardMaterial({
+    color: 0xfef3c7,
+    emissive: 0xf59e0b,
+    emissiveIntensity: 1.85,
+    roughness: 0.25,
+  });
+
+  const safetyBanner = new THREE.MeshStandardMaterial({
+    map: bannerTex,
+    roughness: 0.58,
+    metalness: 0.05,
+  });
+
+  const flagMerahPutih = new THREE.MeshStandardMaterial({
+    map: flagTex,
+    roughness: 0.78,
+    metalness: 0.02,
+    side: THREE.DoubleSide,
+  });
+
+  const asphaltRoad = new THREE.MeshStandardMaterial({
+    map: asphaltTex,
+    bumpMap: soilBump,
+    bumpScale: 0.035,
+    roughness: 0.88,
+    metalness: 0.04,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
+  });
+
+  const roadSignYellow = new THREE.MeshStandardMaterial({
+    map: roadSignTex,
+    roughness: 0.42,
+    metalness: 0.15,
+  });
+
+  const goldMetal = new THREE.MeshPhysicalMaterial({
+    color: 0xf6c343,
+    metalness: 0.94,
+    roughness: 0.18,
+    anisotropy: 0.65,
+    clearcoat: 0.35,
+    clearcoatRoughness: 0.15,
+    emissive: 0x3b2500,
+    emissiveIntensity: 0.2,
+  });
+
+  const quartzRock = new THREE.MeshStandardMaterial({
+    color: 0xd9d2c2,
+    bumpMap: soilBump,
+    bumpScale: 0.06,
+    roughness: 0.68,
+    metalness: 0.08,
+    flatShading: true,
+  });
+
+  const goldSignBoard = new THREE.MeshStandardMaterial({
+    map: goldSignTex,
+    roughness: 0.44,
+    metalness: 0.18,
+  });
+
+  const trackImprint = new THREE.MeshStandardMaterial({
+    map: trackImprintTex,
+    transparent: true,
+    opacity: 0.86,
+    roughness: 0.96,
+    metalness: 0.02,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -3,
+    polygonOffsetUnits: -3,
+  });
+
+  const logBark = new THREE.MeshStandardMaterial({
+    map: logBarkTex,
+    bumpMap: soilBump,
+    bumpScale: 0.08,
+    roughness: 0.90,
+    metalness: 0.02,
+  });
+
+  const logCutEnd = new THREE.MeshStandardMaterial({
+    map: logCutEndTex,
+    roughness: 0.84,
+    metalness: 0.02,
+  });
+
+  const loggingSignBoard = new THREE.MeshStandardMaterial({
+    map: loggingSignTex,
+    roughness: 0.46,
+    metalness: 0.15,
+  });
+
+  const palmBark = new THREE.MeshStandardMaterial({
+    map: palmBarkTex,
+    bumpMap: soilBump,
+    bumpScale: 0.1,
+    roughness: 0.92,
+    metalness: 0.02,
+  });
+
+  const palmFrondGreen = new THREE.MeshStandardMaterial({
+    color: 0x2d6a27,
+    roughness: 0.72,
+    metalness: 0.02,
+    side: THREE.DoubleSide,
+  });
+
+  const palmFruitBunch = new THREE.MeshStandardMaterial({
+    color: 0xd9480f,
+    roughness: 0.56,
+    metalness: 0.06,
+  });
+
+  const palmCutWood = new THREE.MeshStandardMaterial({
+    color: 0xd6b782,
+    bumpMap: soilBump,
+    bumpScale: 0.04,
+    roughness: 0.86,
+    metalness: 0.02,
+  });
+
+  const palmMulchMat = new THREE.MeshStandardMaterial({
+    color: 0x8b6738,
+    bumpMap: soilBump,
+    bumpScale: 0.09,
+    roughness: 0.94,
+    metalness: 0.01,
+  });
+
+  const palmSignBoard = new THREE.MeshStandardMaterial({
+    map: palmSignTex,
+    roughness: 0.45,
+    metalness: 0.15,
+  });
+
   const allMaterials = [
     yellowPaint,
     yellowAccent,
@@ -696,6 +1387,30 @@ export function createMaterialLibrary(
     operatorSuit,
     safetyHelmet,
     brassFitting,
+    terracottaRoof,
+    corrugatedZinc,
+    woodTimber,
+    plasterCream,
+    plasterSage,
+    brickWainscot,
+    villageLampGlow,
+    safetyBanner,
+    flagMerahPutih,
+    asphaltRoad,
+    roadSignYellow,
+    goldMetal,
+    quartzRock,
+    goldSignBoard,
+    trackImprint,
+    logBark,
+    logCutEnd,
+    loggingSignBoard,
+    palmBark,
+    palmFrondGreen,
+    palmFruitBunch,
+    palmCutWood,
+    palmMulchMat,
+    palmSignBoard,
   ];
   const allTextures = [
     soilTex,
@@ -708,6 +1423,19 @@ export function createMaterialLibrary(
     monitorTex,
     trackTex,
     shadowTex,
+    terracottaTex,
+    zincTex,
+    bannerTex,
+    flagTex,
+    asphaltTex,
+    roadSignTex,
+    goldSignTex,
+    trackImprintTex,
+    logBarkTex,
+    logCutEndTex,
+    loggingSignTex,
+    palmBarkTex,
+    palmSignTex,
   ];
 
   return {
@@ -750,6 +1478,30 @@ export function createMaterialLibrary(
     operatorSuit,
     safetyHelmet,
     brassFitting,
+    terracottaRoof,
+    corrugatedZinc,
+    woodTimber,
+    plasterCream,
+    plasterSage,
+    brickWainscot,
+    villageLampGlow,
+    safetyBanner,
+    flagMerahPutih,
+    asphaltRoad,
+    roadSignYellow,
+    goldMetal,
+    quartzRock,
+    goldSignBoard,
+    trackImprint,
+    logBark,
+    logCutEnd,
+    loggingSignBoard,
+    palmBark,
+    palmFrondGreen,
+    palmFruitBunch,
+    palmCutWood,
+    palmMulchMat,
+    palmSignBoard,
     dispose() {
       allMaterials.forEach((m) => m.dispose());
       allTextures.forEach((t) => t.dispose());

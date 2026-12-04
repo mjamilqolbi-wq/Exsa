@@ -1,7 +1,28 @@
 import * as THREE from 'three';
 import { MaterialLibrary } from './materials';
-import { DynamicTerrain } from './terrainPhysics';
-import { DumpTruckRig, ProjectFleetManager, ProjectObstacle } from './projectVehicles';
+import { DynamicTerrain, isOnGoldMineZone, isOnHighwayCorridor, isOnPalmZone } from './terrainPhysics';
+import {
+  DumpTruckRig,
+  FleetBlockerContext,
+  FleetVehicleCollider,
+  ProjectFleetManager,
+  ProjectObstacle,
+} from './projectVehicles';
+import { SiteWorkersManager, WorkerThreatContext } from './siteWorkers';
+import { INDONESIAN_HOUSE_SITES, IndonesianScenery, SceneryObbCollider } from './indonesianScenery';
+import { GoldMineComplex } from './goldMineComplex';
+import { TimberLoggingSystem } from './timberLogging';
+import { PalmPlantationSystem, PalmObstacle } from './palmPlantation';
+
+export interface BoulderObstacle {
+  x: number;
+  z: number;
+  radius: number;
+  baseY: number;
+  topY: number;
+}
+
+export type ObstacleHitKind = 'vehicle' | 'building' | 'boulder' | 'palm' | 'drum';
 
 const _dummy = new THREE.Object3D();
 const _color = new THREE.Color();
@@ -23,17 +44,26 @@ export class QuarryEnvironment {
   public readonly dumpTruck: DumpTruckRig;
   public readonly dumpTruckGroup: THREE.Group;
   public readonly fleet: ProjectFleetManager;
+  public readonly workers: SiteWorkersManager;
+  public readonly indonesianScenery: IndonesianScenery;
+  public readonly goldMine: GoldMineComplex;
+  public readonly timberLogging: TimberLoggingSystem;
+  public readonly palmPlantation: PalmPlantationSystem;
+  private readonly combinedColliders: FleetVehicleCollider[] = [];
+  private readonly staticBuildingColliders: SceneryObbCollider[] = [];
+  public readonly boulderObstacles: BoulderObstacle[] = [];
 
   private readonly trenchGroup = new THREE.Group();
   private readonly truckMarkerGroup = new THREE.Group();
   private readonly gradingGroup = new THREE.Group();
+  private readonly basinGroup = new THREE.Group();
+  private readonly embankmentGroup = new THREE.Group();
 
-  private readonly treeTrunksMesh: THREE.InstancedMesh;
-  private readonly treeCanopyLowerMesh: THREE.InstancedMesh;
-  private readonly treeCanopyUpperMesh: THREE.InstancedMesh;
   private readonly bouldersMesh: THREE.InstancedMesh;
   private readonly gravelPebblesMesh: THREE.InstancedMesh;
   private readonly gravelRecords: GravelRecord[] = [];
+  private flagMesh: THREE.Mesh | null = null;
+  private fuelDrumCenters: Array<{ x: number; y: number; z: number }> = [];
 
   public readonly truckWorldPos = new THREE.Vector3(10.5, 0, -14.5);
   public readonly truckYaw = Math.PI * 0.18;
@@ -52,6 +82,10 @@ export class QuarryEnvironment {
     this.fleet = new ProjectFleetManager(materials, terrain);
     this.group.add(this.fleet.group);
 
+    // 2b. Animated Quarry Site Workers (Foreman, Safety Officer, Surveyor, Marshal, Crew, Mechanic)
+    this.workers = new SiteWorkersManager(materials, terrain);
+    this.group.add(this.workers.group);
+
     // 3. Site Office Container & Fuel Drums
     this.buildSiteOffice(materials, terrain);
 
@@ -66,12 +100,31 @@ export class QuarryEnvironment {
     this.gravelPebblesMesh = this.buildGravelPebbles(materials, terrain);
     this.group.add(this.gravelPebblesMesh);
 
-    // 7. Perimeter Pine Forest (InstancedMesh)
-    const { trunks, lowerCanopy, upperCanopy } = this.buildPineForest(terrain);
-    this.treeTrunksMesh = trunks;
-    this.treeCanopyLowerMesh = lowerCanopy;
-    this.treeCanopyUpperMesh = upperCanopy;
-    this.group.add(trunks, lowerCanopy, upperCanopy);
+    // 7. Authentic Indonesian Tropical Scenery (Rumah Kampung, Kelapa, Pohon Rimbun, Pisang, Rumput)
+    this.indonesianScenery = new IndonesianScenery(materials, terrain);
+    this.group.add(this.indonesianScenery.group);
+
+    // 8. Mountain Gold Mine Complex (Tambang Emas Bukit Gunung Timur: Portal, Lori, Trommel, Gudang Emas)
+    this.goldMine = new GoldMineComplex(materials, terrain);
+    this.group.add(this.goldMine.group);
+
+    // 9. Forestry Timber Yard, Hardwood Logs & 6-Wheel Logging Truck
+    this.timberLogging = new TimberLoggingSystem(materials, terrain);
+    this.group.add(this.timberLogging.group);
+
+    // 10. Kebun Sawit Replanting Plantation (NW Sector)
+    this.palmPlantation = new PalmPlantationSystem(materials, terrain);
+    this.group.add(this.palmPlantation.group);
+
+    // Pre-cache static building OBBs (Houses, Gold Mine Structures) for zero-GC collision checks
+    const houses = this.indonesianScenery.getHouseColliders();
+    for (let i = 0; i < houses.length; i++) {
+      this.staticBuildingColliders.push(houses[i]);
+    }
+    const mineStructs = this.goldMine.getStructureColliders();
+    for (let i = 0; i < mineStructs.length; i++) {
+      this.staticBuildingColliders.push(mineStructs[i]);
+    }
   }
 
   public setTruckFillRatio(ratio: number): void {
@@ -82,12 +135,133 @@ export class QuarryEnvironment {
     return this.dumpTruck.isInsideBed(worldPos);
   }
 
-  public updateFleet(dt: number, elapsedSec: number, terrain: DynamicTerrain): void {
-    this.fleet.update(dt, elapsedSec, terrain);
+  public catchFallingSoilInTruck(worldPos: THREE.Vector3, volumeM3: number): boolean {
+    return this.dumpTruck.tryCatchFallingSoil(worldPos, volumeM3);
+  }
+
+  public isInsideGoldTrommel(worldPos: THREE.Vector3): boolean {
+    return this.goldMine.isInsideTrommelHopper(worldPos);
+  }
+
+  public updateFleet(
+    dt: number,
+    elapsedSec: number,
+    terrain: DynamicTerrain,
+    blockers?: FleetBlockerContext,
+  ): void {
+    this.fleet.update(dt, elapsedSec, terrain, blockers);
+  }
+
+  public updateWorkers(
+    dt: number,
+    elapsedSec: number,
+    terrain: DynamicTerrain,
+    threats?: WorkerThreatContext,
+  ): number {
+    const hitCount = this.workers.update(dt, elapsedSec, terrain, threats);
+    this.indonesianScenery.update(
+      dt,
+      threats?.excX ?? 0,
+      threats?.excZ ?? 0,
+      threats?.truckX ?? this.truckWorldPos.x,
+      threats?.truckZ ?? this.truckWorldPos.z,
+    );
+    this.goldMine.update(dt, elapsedSec);
+    if (this.flagMesh) {
+      this.flagMesh.rotation.y = Math.sin(elapsedSec * 3.1) * 0.16;
+      this.flagMesh.rotation.z = Math.sin(elapsedSec * 5.2) * 0.04;
+    }
+    return hitCount;
+  }
+
+  public getInjuredWorkersCount(): number {
+    return this.workers.getInjuredCount();
+  }
+
+  public resetAllWorkers(terrain: DynamicTerrain): void {
+    this.workers.resetAll(terrain);
   }
 
   public getVehicleObstacles(): ProjectObstacle[] {
     return this.fleet.getObstacles();
+  }
+
+  public getFleetColliders(): readonly FleetVehicleCollider[] {
+    this.combinedColliders.length = 0;
+    const fleetList = this.fleet.getColliders();
+    for (let i = 0; i < fleetList.length; i++) {
+      this.combinedColliders.push(fleetList[i]);
+    }
+    this.combinedColliders.push(this.timberLogging.getCollider());
+    return this.combinedColliders;
+  }
+
+  public getStaticBuildingColliders(): readonly SceneryObbCollider[] {
+    return this.staticBuildingColliders;
+  }
+
+  public getHighwayTruckColliders(): readonly SceneryObbCollider[] {
+    return this.indonesianScenery.getHighwayTruckColliders();
+  }
+
+  public getStandingPalmObstacles(): readonly PalmObstacle[] {
+    return this.palmPlantation.getStandingObstacles();
+  }
+
+  public getFuelDrumCenters(): readonly { x: number; y: number; z: number }[] {
+    return this.fuelDrumCenters;
+  }
+
+  public pointHitsAnyVehicle(worldPos: THREE.Vector3, pad: number): boolean {
+    return (
+      this.dumpTruck.pointHitsTruck(worldPos, pad) ||
+      this.fleet.pointHitsFleet(worldPos, pad) ||
+      this.timberLogging.pointHitsTruck(worldPos, pad) ||
+      this.indonesianScenery.pointHitsHighwayTruck(worldPos, pad)
+    );
+  }
+
+  public pointHitsObstacleKind(worldPos: THREE.Vector3, pad: number): ObstacleHitKind | null {
+    if (this.pointHitsAnyVehicle(worldPos, pad)) {
+      return 'vehicle';
+    }
+    if (
+      this.indonesianScenery.pointHitsHouse(worldPos, pad) ||
+      this.goldMine.pointHitsStructure(worldPos, pad)
+    ) {
+      return 'building';
+    }
+    for (let i = 0; i < this.boulderObstacles.length; i++) {
+      const b = this.boulderObstacles[i];
+      if (worldPos.y < b.baseY - 0.3 || worldPos.y > b.topY + pad) continue;
+      const dx = worldPos.x - b.x;
+      const dz = worldPos.z - b.z;
+      const r = b.radius + pad;
+      if (dx * dx + dz * dz < r * r) {
+        return 'boulder';
+      }
+    }
+    const palms = this.palmPlantation.getStandingObstacles();
+    for (let i = 0; i < palms.length; i++) {
+      const p = palms[i];
+      if (worldPos.y > p.topY + pad) continue;
+      const dx = worldPos.x - p.x;
+      const dz = worldPos.z - p.z;
+      const r = p.radius + pad;
+      if (dx * dx + dz * dz < r * r) {
+        return 'palm';
+      }
+    }
+    for (let i = 0; i < this.fuelDrumCenters.length; i++) {
+      const d = this.fuelDrumCenters[i];
+      if (worldPos.y > d.y + 1.15 + pad) continue;
+      const dx = worldPos.x - d.x;
+      const dz = worldPos.z - d.z;
+      if (dx * dx + dz * dz < (0.42 + pad) * (0.42 + pad)) {
+        return 'drum';
+      }
+    }
+    return null;
   }
 
 
@@ -102,7 +276,7 @@ export class QuarryEnvironment {
     yard.rotation.y = 0.35;
     this.group.add(yard);
 
-    // Shipping container site office
+    // Direksi Keet / Site Office Container with Indonesian Corrugated Overhang & Veranda
     const containerMat = new THREE.MeshStandardMaterial({
       color: 0x2b4560,
       roughness: 0.62,
@@ -113,6 +287,54 @@ export class QuarryEnvironment {
     container.castShadow = true;
     container.receiveShadow = true;
     yard.add(container);
+
+    // Corrugated spandek pitched roof & front kanopi porch
+    const mainRoof = new THREE.Mesh(new THREE.BoxGeometry(6.65, 0.10, 3.25), materials.corrugatedZinc);
+    mainRoof.position.set(0, 2.86, 0.12);
+    mainRoof.rotation.x = 0.08;
+    mainRoof.castShadow = true;
+
+    const porchAwning = new THREE.Mesh(new THREE.BoxGeometry(6.5, 0.08, 1.85), materials.corrugatedZinc);
+    porchAwning.position.set(0, 2.48, 2.15);
+    porchAwning.rotation.x = 0.22;
+    porchAwning.castShadow = true;
+    yard.add(mainRoof, porchAwning);
+
+    // Front veranda timber posts & warm yard lamp
+    [-2.9, 0.1, 2.9].forEach((px) => {
+      const post = new THREE.Mesh(new THREE.BoxGeometry(0.12, 2.35, 0.12), materials.woodTimber);
+      post.position.set(px, 1.175, 2.95);
+      post.castShadow = true;
+      yard.add(post);
+    });
+    const porchLight = new THREE.Mesh(new THREE.SphereGeometry(0.09, 8, 8), materials.villageLampGlow);
+    porchLight.position.set(-1.6, 2.32, 1.85);
+    yard.add(porchLight);
+
+    // K3 Safety Banner ("UTAMAKAN KESELAMATAN KERJA") along roof fascia
+    const banner = new THREE.Mesh(new THREE.BoxGeometry(4.6, 0.72, 0.06), materials.safetyBanner);
+    banner.position.set(0.4, 2.96, 1.65);
+    yard.add(banner);
+
+    // Indonesian Red-White Flag (Bendera Merah Putih) on steel mast beside Direksi Keet
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.05, 5.6, 8), materials.chromeRod);
+    mast.position.set(-4.1, 2.8, 2.1);
+    mast.castShadow = true;
+    const flagGeo = new THREE.BoxGeometry(1.15, 0.72, 0.018);
+    flagGeo.translate(0.575, 0, 0);
+    const flag = new THREE.Mesh(flagGeo, materials.flagMerahPutih);
+    flag.position.set(-4.1, 5.15, 2.1);
+    this.flagMesh = flag;
+    yard.add(mast, flag);
+
+    // Wooden bench & table under Direksi Keet veranda
+    const tableTop = new THREE.Mesh(new THREE.BoxGeometry(1.45, 0.06, 0.80), materials.woodTimber);
+    tableTop.position.set(1.2, 0.72, 2.15);
+    const tableLeg = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.70, 0.55), materials.darkChassis);
+    tableLeg.position.set(1.2, 0.35, 2.15);
+    const bench = new THREE.Mesh(new THREE.BoxGeometry(1.45, 0.42, 0.34), materials.woodTimber);
+    bench.position.set(-0.3, 0.21, 2.15);
+    yard.add(tableTop, tableLeg, bench);
 
     // Office door & window
     const door = new THREE.Mesh(new THREE.BoxGeometry(0.95, 2.1, 0.08), materials.darkChassis);
@@ -130,6 +352,8 @@ export class QuarryEnvironment {
       metalness: 0.5,
     });
     const drumGeo = new THREE.CylinderGeometry(0.32, 0.32, 0.95, 14);
+    const cosO = Math.cos(0.35);
+    const sinO = Math.sin(0.35);
     [
       [4.2, -0.4],
       [4.95, -0.35],
@@ -139,6 +363,11 @@ export class QuarryEnvironment {
       drum.position.set(dx, 0.475, dz);
       drum.castShadow = true;
       yard.add(drum);
+      this.fuelDrumCenters.push({
+        x: ox + dx * cosO + dz * sinO,
+        y: oy,
+        z: oz - dx * sinO + dz * cosO,
+      });
     });
 
     // Jersey safety barriers
@@ -220,10 +449,66 @@ export class QuarryEnvironment {
       this.gradingGroup.add(createStake(gc.x + Math.cos(a) * gr, gc.y + Math.sin(a) * gr));
     }
     this.group.add(this.gradingGroup);
+
+    // Zone D: Retention Basin stakes & circular dig ring (0, 22)
+    const bc = DynamicTerrain.BASIN_CENTER;
+    const br = DynamicTerrain.BASIN_RADIUS + 0.5;
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      this.basinGroup.add(createStake(bc.x + Math.cos(a) * br, bc.y + Math.sin(a) * br));
+    }
+    const basinRingGeo = new THREE.RingGeometry(
+      DynamicTerrain.BASIN_RADIUS - 0.15,
+      DynamicTerrain.BASIN_RADIUS + 0.12,
+      36,
+    );
+    basinRingGeo.rotateX(-Math.PI / 2);
+    const basinRingMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.68,
+      side: THREE.DoubleSide,
+    });
+    const basinRing = new THREE.Mesh(basinRingGeo, basinRingMat);
+    basinRing.position.set(bc.x, terrain.getHeightAt(bc.x, bc.y) + 0.08, bc.y);
+    this.basinGroup.add(basinRing);
+    this.group.add(this.basinGroup);
+
+    // Zone E: Embankment build strip stakes, outline frame & target height markers (18, 2)
+    const ec = DynamicTerrain.EMBANKMENT_CENTER;
+    const ehw = DynamicTerrain.EMBANKMENT_HALF_W + 0.45;
+    const ehl = DynamicTerrain.EMBANKMENT_HALF_L + 0.45;
+    [
+      [ec.x - ehw, ec.y - ehl],
+      [ec.x + ehw, ec.y - ehl],
+      [ec.x - ehw, ec.y],
+      [ec.x + ehw, ec.y],
+      [ec.x - ehw, ec.y + ehl],
+      [ec.x + ehw, ec.y + ehl],
+    ].forEach(([sx, sz]) => this.embankmentGroup.add(createStake(sx, sz)));
+
+    const embFrameGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(ehw * 2, 0.05, ehl * 2));
+    const embFrameMat = new THREE.LineBasicMaterial({ color: 0x10b981 });
+    const embOutline = new THREE.LineSegments(embFrameGeo, embFrameMat);
+    embOutline.position.set(ec.x, terrain.getHeightAt(ec.x, ec.y) + 0.14, ec.y);
+    this.embankmentGroup.add(embOutline);
+
+    // Target height elevation ribbon bar at +1.15m between front corner stakes
+    const targetBar = new THREE.Mesh(
+      new THREE.BoxGeometry(ehw * 2, 0.06, 0.06),
+      materials.hazardStripe,
+    );
+    targetBar.position.set(
+      ec.x,
+      terrain.getHeightAt(ec.x, ec.y - ehl) + DynamicTerrain.EMBANKMENT_TARGET_H,
+      ec.y - ehl,
+    );
+    this.embankmentGroup.add(targetBar);
+    this.group.add(this.embankmentGroup);
   }
 
   private buildBoulders(materials: MaterialLibrary, terrain: DynamicTerrain): THREE.InstancedMesh {
-    const count = 80;
+    const count = 110;
     const geo = new THREE.DodecahedronGeometry(1.0, 1);
     const mesh = new THREE.InstancedMesh(geo, materials.rockMaterial, count);
     mesh.castShadow = true;
@@ -235,25 +520,54 @@ export class QuarryEnvironment {
       return (seed - 1) / 2147483646;
     };
 
-    for (let i = 0; i < count; i++) {
+    let placed = 0;
+    let attempts = 0;
+    while (placed < count && attempts < 700) {
+      attempts++;
       const angle = rand() * Math.PI * 2;
-      const dist = 42 + rand() * 34;
+      const dist = 54 + rand() * 58;
       const x = Math.cos(angle) * dist;
       const z = Math.sin(angle) * dist;
-      const y = terrain.getHeightAt(x, z);
+      if (isOnHighwayCorridor(x, z, 3.6)) continue;
+      if (isOnGoldMineZone(x, z, 3.5)) continue;
+      if (isOnPalmZone(x, z, 2.5)) continue;
 
-      const s = 0.6 + rand() * 1.65;
+      let nearHouse = false;
+      for (let h = 0; h < INDONESIAN_HOUSE_SITES.length; h++) {
+        if (Math.hypot(x - INDONESIAN_HOUSE_SITES[h].x, z - INDONESIAN_HOUSE_SITES[h].z) < 8.5) {
+          nearHouse = true;
+          break;
+        }
+      }
+      if (nearHouse) continue;
+
+      const y = terrain.getHeightAt(x, z);
+      const s = 0.65 + rand() * 1.75;
+      const sx = s * (0.8 + rand() * 0.5);
+      const sy = s * (0.6 + rand() * 0.4);
+      const sz = s * (0.8 + rand() * 0.5);
       _dummy.position.set(x, y + s * 0.35, z);
       _dummy.rotation.set(rand() * Math.PI, rand() * Math.PI, rand() * Math.PI);
-      _dummy.scale.set(s * (0.8 + rand() * 0.5), s * (0.6 + rand() * 0.4), s * (0.8 + rand() * 0.5));
+      _dummy.scale.set(sx, sy, sz);
       _dummy.updateMatrix();
-      mesh.setMatrixAt(i, _dummy.matrix);
+      mesh.setMatrixAt(placed, _dummy.matrix);
 
-      const tint = 0.8 + rand() * 0.35;
-      _color.setRGB(tint, tint * 0.98, tint * 0.94);
-      mesh.setColorAt(i, _color);
+      this.boulderObstacles.push({
+        x,
+        z,
+        radius: Math.max(sx, sz) * 0.78,
+        baseY: y - 0.1,
+        topY: y + s * 0.35 + sy * 0.85,
+      });
+
+      // Volcanic Indonesian andesite / moss-tinted river boulders
+      const tint = 0.72 + rand() * 0.34;
+      _color.setRGB(tint * 0.92, tint * 0.96, tint * 0.88);
+      mesh.setColorAt(placed, _color);
+      placed++;
     }
 
+    mesh.count = placed;
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     mesh.computeBoundingSphere();
@@ -314,9 +628,15 @@ export class QuarryEnvironment {
         z = Math.sin(a) * d;
       }
 
-      // Keep clear of dump truck & site office footprints
-      if (Math.hypot(x - 10.5, z + 14.5) < 4.5 || Math.hypot(x + 24, z + 4) < 5.0) {
-        x += 8.5;
+      // Keep clear of dump truck, site office, paved asphalt highway & gold mine
+      if (
+        Math.hypot(x - 10.5, z + 14.5) < 4.5 ||
+        Math.hypot(x + 24, z + 4) < 5.0 ||
+        isOnHighwayCorridor(x, z, 1.5) ||
+        isOnGoldMineZone(x, z, 1.5)
+      ) {
+        x = -12 + (rand() - 0.5) * 16;
+        z = -12 + (rand() - 0.5) * 16;
       }
 
       const s = 0.55 + Math.pow(rand(), 1.4) * 1.35;
@@ -379,6 +699,7 @@ export class QuarryEnvironment {
     if (changed) {
       this.gravelPebblesMesh.instanceMatrix.needsUpdate = true;
     }
+    this.goldMine.syncOreAt(wx, wz, radius, terrain);
   }
 
   public syncAllGravel(terrain: DynamicTerrain): void {
@@ -392,88 +713,18 @@ export class QuarryEnvironment {
       this.gravelPebblesMesh.setMatrixAt(i, _dummy.matrix);
     }
     this.gravelPebblesMesh.instanceMatrix.needsUpdate = true;
-  }
-
-  private buildPineForest(terrain: DynamicTerrain) {
-    const count = 135;
-    const trunkGeo = new THREE.CylinderGeometry(0.18, 0.28, 3.2, 7);
-    trunkGeo.translate(0, 1.6, 0);
-    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4b3621, roughness: 0.95 });
-
-    const lowerGeo = new THREE.ConeGeometry(1.8, 4.2, 8);
-    lowerGeo.translate(0, 4.2, 0);
-    const upperGeo = new THREE.ConeGeometry(1.3, 3.4, 8);
-    upperGeo.translate(0, 6.4, 0);
-    const foliageMat = new THREE.MeshStandardMaterial({
-      color: 0x2d4c2b,
-      roughness: 0.88,
-      flatShading: true,
-    });
-
-    const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, count);
-    const lowerCanopy = new THREE.InstancedMesh(lowerGeo, foliageMat, count);
-    const upperCanopy = new THREE.InstancedMesh(upperGeo, foliageMat, count);
-    trunks.castShadow = true;
-    lowerCanopy.castShadow = true;
-    upperCanopy.castShadow = true;
-    lowerCanopy.receiveShadow = true;
-
-    let seed = 7711;
-    const rand = () => {
-      seed = (seed * 16807) % 2147483647;
-      return (seed - 1) / 2147483646;
-    };
-
-    for (let i = 0; i < count; i++) {
-      const angle = (i / count) * Math.PI * 2 + (rand() - 0.5) * 0.14;
-      const dist = 62 + rand() * 68;
-      const x = Math.cos(angle) * dist;
-      const z = Math.sin(angle) * dist;
-
-      // Sample inner terrain if within 78m, otherwise approximate rim elevation
-      let y = 11.5 + Math.max(0, dist - 78) * 0.22;
-      if (Math.abs(x) < 78 && Math.abs(z) < 78) {
-        y = terrain.getHeightAt(x, z);
-      }
-
-      const scale = 0.85 + rand() * 0.65;
-      _dummy.position.set(x, y - 0.15, z);
-      _dummy.rotation.set(0, rand() * Math.PI * 2, 0);
-      _dummy.scale.setScalar(scale);
-      _dummy.updateMatrix();
-
-      trunks.setMatrixAt(i, _dummy.matrix);
-      lowerCanopy.setMatrixAt(i, _dummy.matrix);
-      upperCanopy.setMatrixAt(i, _dummy.matrix);
-
-      const g = 0.82 + rand() * 0.34;
-      _color.setRGB(g * 0.86, g, g * 0.82);
-      lowerCanopy.setColorAt(i, _color);
-      upperCanopy.setColorAt(i, _color);
-    }
-
-    trunks.instanceMatrix.needsUpdate = true;
-    lowerCanopy.instanceMatrix.needsUpdate = true;
-    upperCanopy.instanceMatrix.needsUpdate = true;
-    if (lowerCanopy.instanceColor) lowerCanopy.instanceColor.needsUpdate = true;
-    if (upperCanopy.instanceColor) upperCanopy.instanceColor.needsUpdate = true;
-
-    trunks.computeBoundingSphere();
-    lowerCanopy.computeBoundingSphere();
-    upperCanopy.computeBoundingSphere();
-
-    return { trunks, lowerCanopy, upperCanopy };
+    this.goldMine.syncAllOre(terrain);
   }
 
   public dispose(): void {
     this.dumpTruck.dispose();
     this.fleet.dispose();
+    this.workers.dispose();
+    this.indonesianScenery.dispose();
+    this.goldMine.dispose();
+    this.timberLogging.dispose();
+    this.palmPlantation.dispose();
     this.bouldersMesh.geometry.dispose();
     this.gravelPebblesMesh.geometry.dispose();
-    this.treeTrunksMesh.geometry.dispose();
-    (this.treeTrunksMesh.material as THREE.Material).dispose();
-    this.treeCanopyLowerMesh.geometry.dispose();
-    this.treeCanopyUpperMesh.geometry.dispose();
-    (this.treeCanopyLowerMesh.material as THREE.Material).dispose();
   }
 }

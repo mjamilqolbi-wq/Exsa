@@ -1,13 +1,14 @@
 import * as THREE from 'three';
 import { TimeOfDay } from '../types/simulator';
 
-const DUST_CAPACITY = 280;
+const DUST_CAPACITY = 360;
 
 // Reusable color helper (zero-GC)
 const _tmpColor = new THREE.Color();
 
 interface DustParticle {
   active: boolean;
+  isSmoke: boolean;
   age: number;
   maxLife: number;
   x: number;
@@ -217,6 +218,7 @@ export class BucketDustSystem {
     for (let i = 0; i < DUST_CAPACITY; i++) {
       this.pool.push({
         active: false,
+        isSmoke: false,
         age: 0,
         maxLife: 1,
         x: 0,
@@ -282,6 +284,7 @@ export class BucketDustSystem {
     this.cursor = (this.cursor + 1) % DUST_CAPACITY;
 
     p.active = true;
+    p.isSmoke = false;
     p.age = 0;
     p.maxLife = maxLife;
     p.x = x;
@@ -309,6 +312,56 @@ export class BucketDustSystem {
       THREE.MathUtils.lerp(dryR, dampR, m) * jitter,
       THREE.MathUtils.lerp(dryG, dampG, m) * jitter,
       THREE.MathUtils.lerp(dryB, dampB, m) * jitter,
+    );
+    p.r = _tmpColor.r;
+    p.g = _tmpColor.g;
+    p.b = _tmpColor.b;
+    this.colorsDirty = true;
+  }
+
+  /**
+   * Spawn a buoyant diesel exhaust smoke puff from the excavator muffler stack.
+   * soot in [0..1]: 0 = light idle bluish-gray haze, 1 = thick dark soot during crank/heavy load.
+   */
+  public emitSmokePuff(
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    startSize: number,
+    endSize: number,
+    maxLife: number,
+    baseAlpha: number,
+    soot = 0.35,
+  ): void {
+    const idx = this.cursor;
+    const p = this.pool[idx];
+    this.cursor = (this.cursor + 1) % DUST_CAPACITY;
+
+    p.active = true;
+    p.isSmoke = true;
+    p.age = 0;
+    p.maxLife = maxLife;
+    p.x = x;
+    p.y = y;
+    p.z = z;
+    p.vx = vx;
+    p.vy = vy;
+    p.vz = vz;
+    p.startSize = startSize;
+    p.endSize = endSize;
+    p.baseAlpha = baseAlpha;
+    p.rotation = Math.random() * Math.PI * 2;
+    p.rotSpeed = (Math.random() - 0.5) * 2.1;
+
+    const s = THREE.MathUtils.clamp(soot, 0, 1);
+    const jitter = 0.90 + Math.random() * 0.20;
+    _tmpColor.setRGB(
+      THREE.MathUtils.lerp(0.62, 0.13, s) * jitter,
+      THREE.MathUtils.lerp(0.65, 0.13, s) * jitter,
+      THREE.MathUtils.lerp(0.70, 0.15, s) * jitter,
     );
     p.r = _tmpColor.r;
     p.g = _tmpColor.g;
@@ -385,23 +438,35 @@ export class BucketDustSystem {
 
       const t = p.age / p.maxLife;
 
-      // Air drag + subtle warm quarry breeze (+X, +Z) + soft buoyant lift then gentle settle
-      p.vx = p.vx * airDrag + 0.32 * dt;
-      p.vz = p.vz * airDrag + 0.14 * dt;
-      p.vy = p.vy * airDrag + (0.48 * (1 - t * 1.35)) * dt;
+      if (p.isSmoke) {
+        // Hot diesel exhaust rises continuously with thermal buoyancy and diffuses in quarry breeze
+        const smokeDrag = Math.exp(-1.9 * dt);
+        p.vx = p.vx * smokeDrag + 0.44 * dt;
+        p.vz = p.vz * smokeDrag + 0.20 * dt;
+        p.vy = p.vy * smokeDrag + 1.55 * dt;
 
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.z += p.vz * dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.z += p.vz * dt;
+      } else {
+        // Air drag + subtle warm quarry breeze (+X, +Z) + soft buoyant lift then gentle settle
+        p.vx = p.vx * airDrag + 0.32 * dt;
+        p.vz = p.vz * airDrag + 0.14 * dt;
+        p.vy = p.vy * airDrag + (0.48 * (1 - t * 1.35)) * dt;
 
-      // Keep billowing dust above ground surface rather than clipping underground
-      if (getGroundHeight) {
-        const gy = getGroundHeight(p.x, p.z) + 0.08;
-        if (p.y < gy) {
-          p.y = gy;
-          if (p.vy < 0) p.vy *= -0.15;
-          p.vx += (Math.random() - 0.5) * 0.25 * dt;
-          p.vz += (Math.random() - 0.5) * 0.25 * dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.z += p.vz * dt;
+
+        // Keep billowing soil dust above ground surface rather than clipping underground
+        if (getGroundHeight) {
+          const gy = getGroundHeight(p.x, p.z) + 0.08;
+          if (p.y < gy) {
+            p.y = gy;
+            if (p.vy < 0) p.vy *= -0.15;
+            p.vx += (Math.random() - 0.5) * 0.25 * dt;
+            p.vz += (Math.random() - 0.5) * 0.25 * dt;
+          }
         }
       }
 
