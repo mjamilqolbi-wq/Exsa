@@ -18,6 +18,7 @@ import {
   Power,
   RotateCcw,
   ShoppingBag,
+  Siren,
   Sun,
   Truck,
   Volume2,
@@ -275,6 +276,46 @@ export const SimulatorHUD: React.FC<SimulatorHUDProps> = ({
     onDrivePad(0, 0);
     setMobileDriveMode(driveMode);
   };
+
+  const formatEmergencyTime = (sec: number) => {
+    const clamped = Math.max(0, Math.ceil(sec));
+    const m = Math.floor(clamped / 60);
+    const s = clamped % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  };
+
+  const renderEmergencyBanner = () =>
+    telemetry.emergencyActive ? (
+      <div className="pointer-events-auto w-full max-w-2xl mx-auto rounded-xl bg-[#0d1117]/96 border-2 border-rose-500/85 shadow-2xl px-3.5 py-2.5 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-9 h-9 rounded-lg bg-rose-600/25 border border-rose-500/60 flex items-center justify-center shrink-0">
+            <Siren className="w-5 h-5 text-rose-400" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] sm:text-xs font-bold">
+              <span className="text-rose-300 uppercase tracking-wide">
+                Aktivitas Proyek Dihentikan
+              </span>
+              <span aria-hidden="true" className="text-slate-600">·</span>
+              <span className="text-emerald-300 whitespace-nowrap">
+                RS ISLAM · RUMAH SEHAT
+              </span>
+            </div>
+            <div className="text-[11px] sm:text-xs text-slate-200 truncate mt-0.5">
+              {telemetry.emergencyPhaseLabel || 'Ambulans mengevakuasi pekerja yang tertabrak'}
+            </div>
+          </div>
+        </div>
+        <div className="px-2.5 py-1 rounded-lg bg-rose-950/90 border border-rose-400/50 text-center shrink-0">
+          <div className="text-[9px] uppercase tracking-wider text-rose-300 font-semibold">
+            Sisa Waktu
+          </div>
+          <div className="font-mono-num text-sm sm:text-base font-bold text-white leading-tight">
+            {formatEmergencyTime(telemetry.emergencyRemainingSec)}
+          </div>
+        </div>
+      </div>
+    ) : null;
 
   const renderSharedModals = () => (
     <>
@@ -611,6 +652,8 @@ export const SimulatorHUD: React.FC<SimulatorHUDProps> = ({
               )}
             </div>
           )}
+
+          {renderEmergencyBanner()}
         </div>
 
         {/* Mobile Drawer Sheet for Settings, Camera, Time, Speed & Reset */}
@@ -774,7 +817,11 @@ export const SimulatorHUD: React.FC<SimulatorHUDProps> = ({
         )}
 
         {/* Ergonomic Android Thumb-Zone Bottom Controls */}
-        <div className="flex flex-col items-center gap-1.5">
+        <div
+          className={`flex flex-col items-center gap-1.5 ${
+            telemetry.emergencyActive ? 'opacity-45 pointer-events-none' : ''
+          }`}
+        >
           {hudCollapsed ? (
             <button
               type="button"
@@ -1278,6 +1325,12 @@ export const SimulatorHUD: React.FC<SimulatorHUDProps> = ({
         </div>
       </div>
 
+      {telemetry.emergencyActive && (
+        <div className="self-center w-full flex justify-center mt-2">
+          {renderEmergencyBanner()}
+        </div>
+      )}
+
       {/* Keyboard & Mechanical Controls Modal */}
       {showHelp && (
         <div className="pointer-events-auto self-center my-auto w-full max-w-xl bg-[#0d1117]/95 border border-white/15 rounded-xl p-5 shadow-2xl">
@@ -1393,7 +1446,11 @@ export const SimulatorHUD: React.FC<SimulatorHUDProps> = ({
         </button>
 
         {!hudCollapsed && (
-          <div className="pointer-events-auto w-full max-w-[1140px] bg-[#0d1117]/92 border border-white/12 rounded-xl px-4 py-3 shadow-2xl">
+          <div
+            className={`pointer-events-auto w-full max-w-[1140px] bg-[#0d1117]/92 border border-white/12 rounded-xl px-4 py-3 shadow-2xl ${
+              telemetry.emergencyActive ? 'opacity-50 pointer-events-none' : ''
+            }`}
+          >
             {/* Top Row of Dock: Contract Quick Buttons, Camera Modes, Speed & Reset Actions */}
             <div className="flex flex-wrap items-center justify-between gap-2.5 pb-2.5 border-b border-white/10">
               <div className="flex items-center gap-1.5">

@@ -71,6 +71,9 @@ const INITIAL_TELEMETRY: TelemetrySnapshot = {
   contractsCompletedCount: 0,
   lastNoticeText: '',
   recentDamagedParts: [],
+  emergencyActive: false,
+  emergencyRemainingSec: 0,
+  emergencyPhaseLabel: '',
 };
 
 const EMPTY_INPUT: HydraulicInputState = {

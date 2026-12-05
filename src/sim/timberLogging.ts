@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import { MaterialLibrary } from './materials';
 import { DynamicTerrain, LOGGING_YARD_CENTER } from './terrainPhysics';
-import { FleetVehicleCollider } from './projectVehicles';
+import { FleetBlockerContext, FleetVehicleCollider, VehicleDamageRig } from './projectVehicles';
+import { SceneryObbCollider } from './indonesianScenery';
+import { createObb2D, Mtv2D, setObb2D, solveObbOverlap2D } from './vehicleCollision';
 
 // Zero-GC reusable math objects
 const _vA = new THREE.Vector3();
@@ -9,9 +11,12 @@ const _vB = new THREE.Vector3();
 const _vClosest = new THREE.Vector3();
 const _logWorldPos = new THREE.Vector3();
 const _truckLocal = new THREE.Vector3();
+const _spineWorld = new THREE.Vector3();
 const _qYaw = new THREE.Quaternion();
 const _qTilt = new THREE.Quaternion();
 const _up = new THREE.Vector3(0, 1, 0);
+const _logTruckProbe = createObb2D();
+const _logMtv: Mtv2D = { x: 0, z: 0 };
 
 const PARKED_TRUCK_X = LOGGING_YARD_CENTER.x + 10.5; // -33.5
 const PARKED_TRUCK_Z = LOGGING_YARD_CENTER.y + 1.5; // 43.5
@@ -62,6 +67,9 @@ export class TimberLoggingSystem {
 
   private readonly ownGeometries: THREE.BufferGeometry[] = [];
   private readonly ownMaterials: THREE.Material[] = [];
+  private truckDamageRig!: VehicleDamageRig;
+  private chainsGroup!: THREE.Group;
+  private signCollider!: SceneryObbCollider;
 
   public truckX = PARKED_TRUCK_X;
   public truckY = 0;
@@ -132,6 +140,15 @@ export class TimberLoggingSystem {
     board.castShadow = true;
     signGroup.add(board);
     this.group.add(signGroup);
+    this.signCollider = {
+      x: signX,
+      z: signZ,
+      yaw: signGroup.rotation.y,
+      halfW: 1.5,
+      minL: -0.35,
+      maxL: 0.35,
+      maxY: 2.8,
+    };
   }
 
   private buildLoggingTruck(materials: MaterialLibrary): void {
@@ -173,6 +190,19 @@ export class TimberLoggingSystem {
     fuelTank.position.set(-0.88, 0.78, 0.85);
     fuelTank.castShadow = true;
     this.loggingTruckGroup.add(fBumper, rBumper, fuelTank);
+
+    this.truckDamageRig = new VehicleDamageRig(this.loggingTruckGroup, {
+      halfWidth: 1.24,
+      frontZ: 3.90,
+      rearZ: -4.40,
+      sideY: 1.48,
+      sideZ: -0.25,
+      sideLength: 5.8,
+      bumperFrontY: 0.72,
+      bumperRearY: 0.80,
+      frontBumperMesh: fBumper,
+      rearBumperMesh: rBumper,
+    });
 
     // Soft Ground Contact Shadow under Timber Truck
     const shadowGeo = new THREE.PlaneGeometry(4.2, 9.6);
@@ -368,6 +398,19 @@ export class TimberLoggingSystem {
       tl.position.set(tx, 0.84, -4.44);
       this.loggingTruckGroup.add(tl);
     });
+
+    // Heavy ratchet binder chains/straps securing the logs when hauling away
+    this.chainsGroup = new THREE.Group();
+    this.chainsGroup.visible = false;
+    const strapArchGeo = new THREE.TorusGeometry(1.16, 0.032, 6, 16, Math.PI);
+    this.ownGeometries.push(strapArchGeo);
+    [-0.18, -2.25].forEach((sz) => {
+      const strap = new THREE.Mesh(strapArchGeo, materials.hazardStripe);
+      strap.position.set(0, 1.85, sz);
+      strap.scale.set(1.06, 0.85, 1);
+      this.chainsGroup.add(strap);
+    });
+    this.loggingTruckGroup.add(this.chainsGroup);
   }
 
   private buildLogs(materials: MaterialLibrary, terrain: DynamicTerrain): void {
@@ -455,6 +498,10 @@ export class TimberLoggingSystem {
       maxL: 3.95,
       maxY: 3.20,
     };
+  }
+
+  public getSignCollider(): SceneryObbCollider {
+    return this.signCollider;
   }
 
   public pointHitsTruck(worldPos: THREE.Vector3, pad: number): boolean {
@@ -643,29 +690,48 @@ export class TimberLoggingSystem {
     terrain: DynamicTerrain,
     anchorWorldPos: THREE.Vector3,
     turretWorldYaw: number,
+    blockers?: FleetBlockerContext,
+    onWoodImpact?: (pos: THREE.Vector3) => void,
   ): void {
-    // 1. Update truck beacon & auto-haul when >= 6 logs rest inside bed
+    // 1. Update truck beacon, securing chains & auto-haul when >= 6 logs rest inside bed
     this.beaconMat.emissiveIntensity =
       this.haulState !== 'parked'
         ? 0.9 + Math.max(0, Math.sin(elapsedSec * 9.5)) * 2.4
         : 0.4 + Math.max(0, Math.sin(elapsedSec * 4.5)) * 1.1;
+    this.chainsGroup.visible = this.haulState === 'hauling_away';
 
     if (this.haulState === 'hauling_away') {
       this.haulTimer += dt;
       if (this.haulTimer > 1.8) {
-        const speed = 4.5;
-        this.truckX += Math.sin(this.truckYaw) * speed * dt;
-        this.truckZ += Math.cos(this.truckYaw) * speed * dt;
-        this.wheelSpin += (speed * dt) / 0.58;
-        for (let i = 0; i < this.rollingWheels.length; i++) {
-          this.rollingWheels[i].rotation.x = this.wheelSpin;
+        let haulBlocked = false;
+        if (blockers) {
+          setObb2D(_logTruckProbe, this.truckX, this.truckZ, this.truckYaw, 1.55, 3.8, 8.2);
+          if (
+            solveObbOverlap2D(_logTruckProbe, blockers.excChassisObb, _logMtv) ||
+            solveObbOverlap2D(_logTruckProbe, blockers.excTurretObb, _logMtv) ||
+            solveObbOverlap2D(_logTruckProbe, blockers.truckObb, _logMtv) ||
+            solveObbOverlap2D(_logTruckProbe, blockers.officeObb, _logMtv)
+          ) {
+            haulBlocked = true;
+          }
         }
-        this.snapTruckToTerrain(terrain);
+        if (!haulBlocked) {
+          const speed = 4.5;
+          this.truckX += Math.sin(this.truckYaw) * speed * dt;
+          this.truckZ += Math.cos(this.truckYaw) * speed * dt;
+          this.wheelSpin += (speed * dt) / 0.58;
+          for (let i = 0; i < this.rollingWheels.length; i++) {
+            this.rollingWheels[i].rotation.x = this.wheelSpin;
+          }
+          this.snapTruckToTerrain(terrain);
+        }
       }
       if (this.haulTimer > 7.5) {
         this.respawnLogsAndTruck(terrain);
       }
     }
+
+    const spineSamples = [-0.46, -0.23, 0, 0.23, 0.46];
 
     // 2. Step held, truck-bed loose gravity, or ground logs
     for (let i = 0; i < this.logs.length; i++) {
@@ -678,9 +744,74 @@ export class TimberLoggingSystem {
         const cosY = Math.cos(log.yaw);
         const targetX = anchorWorldPos.x - sinY * log.grabOffsetAlongLog;
         const targetZ = anchorWorldPos.z - cosY * log.grabOffsetAlongLog;
-        const floorY = terrain.getHeightAt(targetX, targetZ) + LOG_RADIUS + 0.04;
-        log.pos.set(targetX, Math.max(floorY, anchorWorldPos.y), targetZ);
         log.pitch = THREE.MathUtils.clamp(-log.grabOffsetAlongLog * 0.14, -0.32, 0.32);
+        log.pos.set(targetX, anchorWorldPos.y, targetZ);
+
+        // Multi-point trunk spine collision against terrain, logging truck cab/stanchions/deck, and excavator
+        const sinP = Math.sin(log.pitch);
+        const cosP = Math.cos(log.pitch);
+        this.loggingTruckGroup.updateWorldMatrix(true, false);
+
+        for (let pass = 0; pass < 2; pass++) {
+          for (let s = 0; s < spineSamples.length; s++) {
+            const d = spineSamples[s] * LOG_LENGTH;
+            const sx = log.pos.x + sinY * cosP * d;
+            const sy = log.pos.y - sinP * d;
+            const sz = log.pos.z + cosY * cosP * d;
+            _spineWorld.set(sx, sy, sz);
+
+            // Ground support along whole trunk length
+            const groundMinY = terrain.getHeightAt(sx, sz) + LOG_RADIUS + 0.04;
+            if (_spineWorld.y < groundMinY) {
+              log.pos.y += groundMinY - _spineWorld.y;
+              _spineWorld.y = groundMinY;
+            }
+
+            // Logging truck cab, headache rack, bed floor, and stanchion collision
+            const tdx = _spineWorld.x - this.truckX;
+            const tdz = _spineWorld.z - this.truckZ;
+            if (tdx * tdx + tdz * tdz < 36) {
+              _truckLocal.copy(_spineWorld);
+              this.loggingTruckGroup.worldToLocal(_truckLocal);
+              if (_truckLocal.z >= 1.04 && _truckLocal.z <= 4.05 && Math.abs(_truckLocal.x) < 1.38 && _truckLocal.y < 3.12 + LOG_RADIUS) {
+                const pushZ = _truckLocal.z - (1.04 - LOG_RADIUS);
+                const sinT = Math.sin(this.truckYaw);
+                const cosT = Math.cos(this.truckYaw);
+                log.pos.x -= sinT * pushZ;
+                log.pos.z -= cosT * pushZ;
+              } else if (_truckLocal.z >= -4.25 && _truckLocal.z < 1.06) {
+                if (Math.abs(_truckLocal.x) < 1.32 && _truckLocal.y < 1.18 + LOG_RADIUS) {
+                  log.pos.y += 1.18 + LOG_RADIUS - _truckLocal.y;
+                } else if (Math.abs(_truckLocal.x) > 1.04 && Math.abs(_truckLocal.x) < 1.56 && _truckLocal.y < 2.86 + LOG_RADIUS) {
+                  const signX = Math.sign(_truckLocal.x);
+                  const pushOut = signX > 0 ? (1.04 - _truckLocal.x) : (-1.04 - _truckLocal.x);
+                  const cosT = Math.cos(this.truckYaw);
+                  const sinT = Math.sin(this.truckYaw);
+                  if (_truckLocal.y > 2.25) {
+                    log.pos.y += 2.86 + LOG_RADIUS - _truckLocal.y;
+                  } else {
+                    log.pos.x += cosT * pushOut;
+                    log.pos.z -= sinT * pushOut;
+                  }
+                }
+              }
+            }
+
+            // Excavator turret/chassis clearance so carried trunk doesn't phase through excavator cab
+            if (blockers) {
+              const ex = blockers.excChassisObb.cx;
+              const ez = blockers.excChassisObb.cz;
+              const edx = _spineWorld.x - ex;
+              const edz = _spineWorld.z - ez;
+              const ed = Math.hypot(edx, edz);
+              if (ed < 2.05 && _spineWorld.y < 3.45) {
+                const push = 2.05 - ed;
+                log.pos.x += (edx / Math.max(ed, 0.01)) * push;
+                log.pos.z += (edz / Math.max(ed, 0.01)) * push;
+              }
+            }
+          }
+        }
 
         log.mesh.position.copy(log.pos);
         log.mesh.rotation.order = 'YXZ';
@@ -708,29 +839,43 @@ export class TimberLoggingSystem {
           log.vel.y -= 14.5 * dt;
           log.pos.addScaledVector(log.vel, dt);
 
-          // Confine inside stanchion stakes & headache rack naturally (without straightening yaw!)
-          if (log.pos.x < -0.98) {
-            log.pos.x = -0.98;
+          // Confine center + both log tips inside stanchion stakes & headache rack naturally
+          const halfL = LOG_LENGTH * 0.46;
+          const tipOffsetX = Math.abs(Math.sin(log.yaw)) * halfL;
+          const tipOffsetZ = Math.abs(Math.cos(log.yaw)) * halfL;
+          const maxCenterX = Math.max(0.22, 1.04 - tipOffsetX);
+          const minCenterZ = -3.82 + tipOffsetZ;
+          const maxCenterZ = 0.96 - tipOffsetZ;
+
+          if (log.pos.x < -maxCenterX) {
+            log.pos.x = -maxCenterX;
             log.vel.x = Math.abs(log.vel.x) * 0.25;
-          } else if (log.pos.x > 0.98) {
-            log.pos.x = 0.98;
+            if (tipOffsetX > 0.72) log.yaw *= 0.88;
+          } else if (log.pos.x > maxCenterX) {
+            log.pos.x = maxCenterX;
             log.vel.x = -Math.abs(log.vel.x) * 0.25;
+            if (tipOffsetX > 0.72) log.yaw *= 0.88;
           }
-          if (log.pos.z > 0.22) {
-            log.pos.z = 0.22;
+          if (log.pos.z > maxCenterZ) {
+            log.pos.z = maxCenterZ;
             log.vel.z = -Math.abs(log.vel.z) * 0.2;
-          } else if (log.pos.z < -2.65) {
-            log.pos.z = -2.65;
+          } else if (log.pos.z < minCenterZ) {
+            log.pos.z = minCenterZ;
             log.vel.z = Math.abs(log.vel.z) * 0.2;
           }
 
           if (log.pos.y <= supportY) {
+            const impactVy = Math.abs(log.vel.y);
             log.pos.y = supportY;
-            if (Math.abs(log.vel.y) > 1.2) {
+            if (impactVy > 1.2) {
               // Gentle bounce settle preserving crooked yaw
               log.vel.y = -log.vel.y * 0.14;
               log.vel.x *= 0.4;
               log.vel.z *= 0.4;
+              if (onWoodImpact) {
+                this.computeWorldPose(log, _logWorldPos);
+                onWoodImpact(_logWorldPos);
+              }
             } else {
               log.vel.set(0, 0, 0);
             }
@@ -748,11 +893,15 @@ export class TimberLoggingSystem {
       // Free ground gravity & terrain-slope conform
       const groundY = terrain.getHeightAt(log.pos.x, log.pos.z) + LOG_RADIUS + 0.02;
       if (log.pos.y > groundY + 0.015 || Math.abs(log.vel.y) > 0.05) {
+        const impactVy = Math.abs(log.vel.y);
         log.vel.y -= 14.0 * dt;
         log.pos.addScaledVector(log.vel, dt);
         if (log.pos.y <= groundY) {
           log.pos.y = groundY;
           log.vel.set(0, 0, 0);
+          if (impactVy > 1.2 && onWoodImpact) {
+            onWoodImpact(log.pos);
+          }
         }
         log.mesh.position.copy(log.pos);
         terrain.getNormalAt(log.pos.x, log.pos.z, _logWorldPos);
@@ -763,6 +912,10 @@ export class TimberLoggingSystem {
     }
   }
 
+  public applyTruckVisualDamage(worldPos: THREE.Vector3, severity = 0.9): void {
+    this.truckDamageRig.applyHit(worldPos, severity);
+  }
+
   public respawnLogsAndTruck(terrain: DynamicTerrain): void {
     this.heldLogId = null;
     this.haulState = 'parked';
@@ -770,6 +923,7 @@ export class TimberLoggingSystem {
     this.truckX = PARKED_TRUCK_X;
     this.truckZ = PARKED_TRUCK_Z;
     this.truckYaw = PARKED_TRUCK_YAW;
+    this.truckDamageRig.reset();
     this.snapTruckToTerrain(terrain);
 
     const baseX = LOGGING_YARD_CENTER.x - 1.5;
@@ -806,6 +960,7 @@ export class TimberLoggingSystem {
   }
 
   public dispose(): void {
+    this.truckDamageRig.dispose();
     this.ownGeometries.forEach((g) => g.dispose());
     this.ownMaterials.forEach((m) => m.dispose());
   }

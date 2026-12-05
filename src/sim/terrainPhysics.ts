@@ -31,6 +31,35 @@ export const GOLD_MINE_RADIUS = 10.5;
 export const GOLD_TROMMEL_POS = new THREE.Vector2(90.5, 31.5);
 export const GOLD_MINE_BENCH_Y = 7.4;
 
+export const ARTISANAL_MINE_CENTER = new THREE.Vector2(94.5, 42.2);
+
+export function getRiverCenterZ(x: number): number {
+  return 60.0 - x * 0.105 + Math.sin(x * 0.042 + 0.6) * 2.1;
+}
+
+export function getRiverHalfWidth(x: number): number {
+  const mineBend = Math.max(0, 1 - Math.abs(x - 93) / 16) * 1.45;
+  return 4.75 + mineBend + Math.sin(x * 0.07) * 0.32;
+}
+
+export function getRiverSurfaceY(x: number): number {
+  return -0.35 + THREE.MathUtils.smoothstep(x, 30, 120) * 2.65;
+}
+
+export function isOnRiverCorridor(x: number, z: number, extraMargin = 0): boolean {
+  const rz = getRiverCenterZ(x);
+  const hw = getRiverHalfWidth(x);
+  return Math.abs(z - rz) <= hw + extraMargin;
+}
+
+export function isOnHighwayBridge(x: number, z: number): boolean {
+  return (
+    Math.abs(x - getHighwayCenterX(z)) <= HIGHWAY_HALF_WIDTH + 0.55 &&
+    z >= 43.2 &&
+    z <= 58.8
+  );
+}
+
 export const LOGGING_YARD_CENTER = new THREE.Vector2(-44, 42);
 export const LOGGING_YARD_RADIUS = 13.5;
 
@@ -56,6 +85,9 @@ export function isOnGoldMineZone(x: number, z: number, extraMargin = 0): boolean
     return true;
   }
   if (Math.hypot(x - GOLD_TROMMEL_POS.x, z - GOLD_TROMMEL_POS.y) <= 5.5 + extraMargin) {
+    return true;
+  }
+  if (Math.hypot(x - ARTISANAL_MINE_CENTER.x, z - ARTISANAL_MINE_CENTER.y) <= 10.5 + extraMargin) {
     return true;
   }
   // Mountain haul ramp branching east off the highway around z = 22
@@ -374,6 +406,29 @@ export class DynamicTerrain {
       h = THREE.MathUtils.lerp(h, 0.28 + gentleRoll, palmW);
     }
 
+    // Alluvial Gold Panning Gravel Terrace ("Gosong Sungai Pendulang Emas") on north riverbank near Gold Mine
+    const waterY = getRiverSurfaceY(x);
+    if (x >= 80 && x <= 108 && z >= 36.2 && z <= 46.8) {
+      const xW = THREE.MathUtils.smoothstep(x, 80, 84.5) * (1 - THREE.MathUtils.smoothstep(x, 103.5, 108));
+      const zW = THREE.MathUtils.smoothstep(z, 36.2, 39.2) * (1 - THREE.MathUtils.smoothstep(z, 44.2, 46.8));
+      const barW = xW * zW;
+      if (barW > 0.001) {
+        h = THREE.MathUtils.lerp(h, waterY + 0.48, barW);
+      }
+    }
+
+    // Winding Flowing River Channel descending east-to-west past Gold Mine & under Highway River Bridge
+    const rz = getRiverCenterZ(x);
+    const rhw = getRiverHalfWidth(x);
+    const dRiver = Math.abs(z - rz);
+    if (dRiver < rhw + 5.2) {
+      const normDist = Math.min(1, dRiver / (rhw + 0.6));
+      const channelDepth = 1.42 * (1 - normDist * normDist * 0.72);
+      const riverBedY = waterY - Math.max(0.18, channelDepth);
+      const bankW = 1 - THREE.MathUtils.smoothstep(dRiver, rhw * 0.55, rhw + 5.0);
+      h = THREE.MathUtils.lerp(h, riverBedY, bankW);
+    }
+
     return h;
   }
 
@@ -528,6 +583,13 @@ export class DynamicTerrain {
     return h11 + (h01 - h11) * (1 - fx) + (h10 - h11) * (1 - fz);
   }
 
+  public getDriveableSurfaceY(wx: number, wz: number): number {
+    if (isOnHighwayBridge(wx, wz)) {
+      return getHighwayElevationY(wz) + 0.08;
+    }
+    return this.getHeightAt(wx, wz);
+  }
+
   public getNormalAt(wx: number, wz: number, out: THREE.Vector3): THREE.Vector3 {
     const eps = 0.45;
     const hL = this.getHeightAt(wx - eps, wz);
@@ -566,6 +628,13 @@ export class DynamicTerrain {
   }
 
   public getSoilTypeAt(wx: number, wz: number): string {
+    if (!isOnHighwayBridge(wx, wz) && isOnRiverCorridor(wx, wz, 2.2)) {
+      if (wx >= 80 && wx <= 108) return 'Kerikil Aluvial Emas Sungai';
+      return 'Pasir & Batu Kali Basah';
+    }
+    if (wx >= 82 && wx <= 106 && wz >= 38 && wz <= 45) {
+      return 'Pasir Dulang Emas Rakyat';
+    }
     const gx = Math.round(THREE.MathUtils.clamp((wx + HALF_SIZE) / CELL_SIZE, 0, GRID_RES));
     const gz = Math.round(THREE.MathUtils.clamp((wz + HALF_SIZE) / CELL_SIZE, 0, GRID_RES));
     const i = this.idx(gx, gz);
@@ -985,6 +1054,12 @@ export class DynamicTerrain {
         const goldRich = this.goldRichness[i];
         const onGoldZone = isOnGoldMineZone(wx, wz, 0.5);
 
+        const onRiverZone = isOnRiverCorridor(wx, wz, 2.2);
+        const waterY = getRiverSurfaceY(wx);
+        const dRiver = Math.abs(wz - getRiverCenterZ(wx));
+        const rhw = getRiverHalfWidth(wx);
+        const onPanningBar = wx >= 81.5 && wx <= 106.5 && wz >= 37.5 && wz <= 45.2;
+
         if (goldRich > 0.05) {
           // Mineral-rich ochre & gleaming gold-quartz ore bench on the eastern mountain hill
           const veinWave = 0.5 + 0.5 * Math.sin(wx * 0.85 + wz * 0.68);
@@ -992,6 +1067,25 @@ export class DynamicTerrain {
           r = THREE.MathUtils.lerp(r, 0.72 + goldStreak * 0.22, goldRich * 0.9);
           g = THREE.MathUtils.lerp(g, 0.53 + goldStreak * 0.22, goldRich * 0.9);
           b = THREE.MathUtils.lerp(b, 0.22 + goldStreak * 0.04, goldRich * 0.9);
+        } else if (onRiverZone && dugDepth < 0.08 && loose < 0.05) {
+          // Wet pebble banks & shadowed deep teal-stone riverbed
+          const waterDepth = Math.max(0, waterY - h);
+          const bankGravelT = 1 - THREE.MathUtils.smoothstep(dRiver, rhw * 0.7, rhw + 2.2);
+          r = THREE.MathUtils.lerp(r, 0.47, bankGravelT);
+          g = THREE.MathUtils.lerp(g, 0.41, bankGravelT);
+          b = THREE.MathUtils.lerp(b, 0.32, bankGravelT);
+          if (waterDepth > 0.02) {
+            const subT = THREE.MathUtils.clamp(waterDepth / 1.15, 0, 1);
+            r = THREE.MathUtils.lerp(r, 0.18, subT);
+            g = THREE.MathUtils.lerp(g, 0.26, subT);
+            b = THREE.MathUtils.lerp(b, 0.25, subT);
+          }
+        } else if (onPanningBar && dugDepth < 0.06 && loose < 0.05) {
+          // Alluvial gold-sand panning gravel terrace beside the traditional sluices
+          const speck = 0.5 + 0.5 * Math.sin(wx * 1.4 + wz * 1.2);
+          r = THREE.MathUtils.lerp(r, 0.58 + speck * 0.06, 0.85);
+          g = THREE.MathUtils.lerp(g, 0.48 + speck * 0.04, 0.85);
+          b = THREE.MathUtils.lerp(b, 0.33, 0.85);
         } else if ((onRoadShoulder || onGoldZone) && dugDepth < 0.06 && loose < 0.05) {
           // Compacted sirtu / crushed stone road shoulder, quarry access & mine ramp
           const gravelT = onConnectorRoad

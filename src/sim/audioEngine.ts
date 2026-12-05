@@ -34,6 +34,12 @@ export class ExcavatorAudioEngine {
   private digGain: GainNode | null = null;
   private sharedNoiseBuffer: AudioBuffer | null = null;
 
+  // Emergency ambulance two-tone / wail siren
+  private sirenOscA: OscillatorNode | null = null;
+  private sirenOscB: OscillatorNode | null = null;
+  private sirenFilter: BiquadFilterNode | null = null;
+  private sirenGain: GainNode | null = null;
+
   private beepTimer = 0;
   private muted = false;
   private initialized = false;
@@ -583,7 +589,83 @@ export class ExcavatorAudioEngine {
     }
   }
 
+  private ensureSirenNodes(): void {
+    if (!this.ctx || !this.masterGain || this.sirenGain) return;
+
+    this.sirenFilter = this.ctx.createBiquadFilter();
+    this.sirenFilter.type = 'lowpass';
+    this.sirenFilter.frequency.value = 1850;
+    this.sirenFilter.Q.value = 2.0;
+
+    this.sirenGain = this.ctx.createGain();
+    this.sirenGain.gain.value = 0;
+
+    this.sirenOscA = this.ctx.createOscillator();
+    this.sirenOscA.type = 'sawtooth';
+    this.sirenOscA.frequency.value = 660;
+
+    this.sirenOscB = this.ctx.createOscillator();
+    this.sirenOscB.type = 'triangle';
+    this.sirenOscB.frequency.value = 666;
+
+    this.sirenOscA.connect(this.sirenFilter);
+    this.sirenOscB.connect(this.sirenFilter);
+    this.sirenFilter.connect(this.sirenGain);
+    this.sirenGain.connect(this.masterGain);
+
+    this.sirenOscA.start();
+    this.sirenOscB.start();
+  }
+
+  public updateAmbulanceSiren(active: boolean, distanceMeters: number): void {
+    if (!this.initialized || !this.ctx || !this.masterGain) return;
+    if (!active && !this.sirenGain) return;
+
+    this.ensureSirenNodes();
+    if (!this.sirenGain || !this.sirenOscA || !this.sirenOscB || !this.sirenFilter) return;
+
+    const t = this.ctx.currentTime;
+    if (!active || this.muted) {
+      this.sirenGain.gain.setTargetAtTime(0, t, 0.08);
+      return;
+    }
+
+    // Authentic Indonesian ambulance hi-lo / sweeping siren (~1.35 Hz cadence)
+    const cycle = (t * 1.35) % 1;
+    const smoothSweep = Math.sin(t * 8.4) * 18;
+    const baseFreq = cycle < 0.5 ? 935 : 655;
+    const targetFreq = baseFreq + smoothSweep;
+
+    this.sirenOscA.frequency.setTargetAtTime(targetFreq, t, 0.028);
+    this.sirenOscB.frequency.setTargetAtTime(targetFreq * 1.009, t, 0.028);
+    this.sirenFilter.frequency.setTargetAtTime(cycle < 0.5 ? 2100 : 1550, t, 0.04);
+
+    const distAtten = Math.max(0.16, Math.min(1.0, 1.0 - distanceMeters / 95));
+    const targetVol = distAtten * 0.20;
+    this.sirenGain.gain.setTargetAtTime(targetVol, t, 0.06);
+  }
+
   public dispose(): void {
+    if (this.sirenOscA) {
+      try {
+        this.sirenOscA.stop();
+        this.sirenOscA.disconnect();
+      } catch {
+        // ignore
+      }
+      this.sirenOscA = null;
+    }
+    if (this.sirenOscB) {
+      try {
+        this.sirenOscB.stop();
+        this.sirenOscB.disconnect();
+      } catch {
+        // ignore
+      }
+      this.sirenOscB = null;
+    }
+    this.sirenFilter = null;
+    this.sirenGain = null;
     if (this.ctx) {
       this.ctx.close().catch(() => {});
       this.ctx = null;

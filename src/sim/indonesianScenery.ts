@@ -7,11 +7,14 @@ import {
   HIGHWAY_HALF_WIDTH,
   getHighwayCenterX,
   getHighwayElevationY,
+  getRiverSurfaceY,
   isOnGoldMineZone,
   isOnHighwayCorridor,
   isOnLoggingZone,
   isOnPalmZone,
+  isOnRiverCorridor,
 } from './terrainPhysics';
+import { VehicleDamageRig } from './projectVehicles';
 
 const _dummy = new THREE.Object3D();
 const _color = new THREE.Color();
@@ -25,6 +28,20 @@ export interface SceneryObbCollider {
   minL: number;
   maxL: number;
   maxY: number;
+}
+
+export interface StaticPoleObstacle {
+  x: number;
+  z: number;
+  radius: number;
+}
+
+export interface PlayableTreeObstacle {
+  x: number;
+  z: number;
+  radius: number;
+  baseY: number;
+  topY: number;
 }
 
 export interface VillageHouseSpec {
@@ -53,6 +70,7 @@ interface HighwayTruckRig {
   baseSpeed: number;
   curSpeed: number;
   collider: SceneryObbCollider;
+  damageRig: VehicleDamageRig;
 }
 
 function toMergeablePart(geo: THREE.BufferGeometry): THREE.BufferGeometry {
@@ -101,7 +119,11 @@ export class IndonesianScenery {
   private readonly highwayTrucks: HighwayTruckRig[] = [];
   private readonly houseColliders: SceneryObbCollider[] = [];
   private readonly houseGroups: THREE.Group[] = [];
+  private readonly bridgeColliders: SceneryObbCollider[] = [];
+  private readonly bridgeGroups: THREE.Group[] = [];
   private readonly highwayTruckColliders: SceneryObbCollider[] = [];
+  private readonly staticPoleObstacles: StaticPoleObstacle[] = [];
+  private readonly playableTreeObstacles: PlayableTreeObstacle[] = [];
 
   private readonly ownGeometries: THREE.BufferGeometry[] = [];
   private readonly ownMaterials: THREE.Material[] = [];
@@ -263,15 +285,18 @@ export class IndonesianScenery {
       const cy = getHighwayElevationY(z);
       const dx = getHighwayCenterX(z + 0.5) - getHighwayCenterX(z - 0.5);
       const yaw = Math.atan2(dx, 1.0);
+      const onBridgeSpan = z >= 43.2 && z <= 58.8;
 
-      // East side concrete drainage curb hugging mountain foot
-      const curb = curbBlockGeo.clone();
-      curb.rotateY(yaw);
-      curb.translate(cx + roadHalfW + 0.38, cy + 0.14, z);
-      curbBlocks.push(toMergeablePart(curb));
+      if (!onBridgeSpan) {
+        // East side concrete drainage curb hugging mountain foot
+        const curb = curbBlockGeo.clone();
+        curb.rotateY(yaw);
+        curb.translate(cx + roadHalfW + 0.38, cy + 0.14, z);
+        curbBlocks.push(toMergeablePart(curb));
+      }
 
-      // Leave gap on west edge at quarry entrance [-19.5 .. -4.5]
-      if (z >= -19.5 && z <= -4.5) continue;
+      // Leave gap on west edge at quarry entrance [-19.5 .. -4.5] and across river bridge [43.2 .. 58.8]
+      if ((z >= -19.5 && z <= -4.5) || onBridgeSpan) continue;
 
       const gx = cx - roadHalfW - 0.48;
       const post = postGeo.clone();
@@ -281,7 +306,11 @@ export class IndonesianScenery {
 
       // Guardrail span beam
       const nextZ = z + 3.6;
-      if (nextZ <= 140 && !(nextZ >= -19.5 && nextZ <= -4.5)) {
+      if (
+        nextZ <= 140 &&
+        !(nextZ >= -19.5 && nextZ <= -4.5) &&
+        !(nextZ >= 43.2 && nextZ <= 58.8)
+      ) {
         const midZ = z + 1.8;
         const mx = getHighwayCenterX(midZ) - roadHalfW - 0.44;
         const my = getHighwayElevationY(midZ) + 0.62;
@@ -318,6 +347,9 @@ export class IndonesianScenery {
       this.group.add(curbMesh);
     }
 
+    // 3b. Highway River Bridge ("Jembatan Sungai Tambang") spanning z = 43.2 .. 58.8
+    this.buildHighwayRiverBridge(materials, concreteMat, roadHalfW);
+
     // 4. Indonesian Highway PJU Street Lamps along western shoulder
     const pjuPoleGeo = new THREE.CylinderGeometry(0.11, 0.17, 8.8, 8);
     const pjuArmGeo = new THREE.BoxGeometry(2.1, 0.11, 0.11);
@@ -325,7 +357,7 @@ export class IndonesianScenery {
     this.ownGeometries.push(pjuPoleGeo, pjuArmGeo, pjuHeadGeo);
 
     for (let z = -132; z <= 132; z += 26) {
-      if (z > -20 && z < -4) continue;
+      if ((z > -20 && z < -4) || (z > 41 && z < 61)) continue;
       const cx = getHighwayCenterX(z);
       const cy = getHighwayElevationY(z);
       const dx = getHighwayCenterX(z + 0.5) - getHighwayCenterX(z - 0.5);
@@ -348,6 +380,11 @@ export class IndonesianScenery {
 
       pju.add(pole, arm, head);
       this.group.add(pju);
+      this.staticPoleObstacles.push({
+        x: cx - roadHalfW - 1.15,
+        z,
+        radius: 0.34,
+      });
     }
 
     // 5. Yellow Warning Road Signs ("HATI-HATI KENDARAAN PROYEK") approaching quarry junction
@@ -376,7 +413,117 @@ export class IndonesianScenery {
 
       signGrp.add(post, board);
       this.group.add(signGrp);
+      this.staticPoleObstacles.push({
+        x: sx,
+        z,
+        radius: 0.35,
+      });
     });
+  }
+
+  private buildHighwayRiverBridge(
+    materials: MaterialLibrary,
+    concreteMat: THREE.MeshStandardMaterial,
+    roadHalfW: number,
+  ): void {
+    const zMid = 51.0;
+    const spanLen = 15.8;
+    const cx = getHighwayCenterX(zMid);
+    const cy = getHighwayElevationY(zMid);
+    const dx = getHighwayCenterX(zMid + 1.0) - getHighwayCenterX(zMid - 1.0);
+    const yaw = Math.atan2(dx, 2.0);
+    const waterY = getRiverSurfaceY(cx);
+
+    const bridgeGrp = new THREE.Group();
+    bridgeGrp.position.set(cx, cy, zMid);
+    bridgeGrp.rotation.y = yaw;
+
+    // Reinforced Concrete Deck Apron underneath Asphalt + Steel I-Beams
+    const deckGeo = new THREE.BoxGeometry(roadHalfW * 2 + 1.4, 0.38, spanLen);
+    const girderGeo = new THREE.BoxGeometry(0.38, 0.62, spanLen - 0.3);
+    const parapetGeo = new THREE.BoxGeometry(0.36, 1.05, spanLen);
+    const topRailGeo = new THREE.BoxGeometry(0.18, 0.16, spanLen);
+    const pierGeo = new THREE.BoxGeometry(1.15, Math.max(2.6, cy - waterY + 2.4), 1.35);
+    const pierCapGeo = new THREE.BoxGeometry(roadHalfW * 2 + 0.8, 0.45, 1.45);
+    const reflectorGeo = new THREE.BoxGeometry(0.24, 0.42, 0.24);
+
+    this.ownGeometries.push(
+      deckGeo,
+      girderGeo,
+      parapetGeo,
+      topRailGeo,
+      pierGeo,
+      pierCapGeo,
+      reflectorGeo,
+    );
+
+    const deck = new THREE.Mesh(deckGeo, concreteMat);
+    deck.position.set(0, -0.14, 0);
+    deck.receiveShadow = true;
+    deck.castShadow = true;
+    bridgeGrp.add(deck);
+
+    [-4.8, 0, 4.8].forEach((gx) => {
+      const girder = new THREE.Mesh(girderGeo, materials.darkChassis);
+      girder.position.set(gx, -0.58, 0);
+      girder.castShadow = true;
+      bridgeGrp.add(girder);
+    });
+
+    // Concrete Piers anchored down into riverbed + crosshead cap beams
+    [-5.6, 5.6].forEach((pz) => {
+      const pierCap = new THREE.Mesh(pierCapGeo, concreteMat);
+      pierCap.position.set(0, -0.95, pz);
+      pierCap.castShadow = true;
+      bridgeGrp.add(pierCap);
+      [-4.6, 4.6].forEach((px) => {
+        const pier = new THREE.Mesh(pierGeo, concreteMat);
+        pier.position.set(px, -2.15, pz);
+        pier.castShadow = true;
+        pier.receiveShadow = true;
+        bridgeGrp.add(pier);
+      });
+    });
+
+    // Left & Right Bridge Parapet Barriers + Red-White Reflectors
+    const cosY = Math.cos(yaw);
+    const sinY = Math.sin(yaw);
+    [-1, 1].forEach((side) => {
+      const localX = side * (roadHalfW + 0.34);
+      const parapet = new THREE.Mesh(parapetGeo, concreteMat);
+      parapet.position.set(localX, 0.56, 0);
+      parapet.castShadow = true;
+      parapet.receiveShadow = true;
+      const topRail = new THREE.Mesh(topRailGeo, materials.gunmetalSteel);
+      topRail.position.set(localX, 1.15, 0);
+      topRail.castShadow = true;
+      bridgeGrp.add(parapet, topRail);
+
+      [-7.5, 0, 7.5].forEach((rz) => {
+        const post = new THREE.Mesh(reflectorGeo, materials.hazardStripe);
+        post.position.set(localX, 1.18, rz);
+        bridgeGrp.add(post);
+      });
+
+      const railGrp = new THREE.Group();
+      const wx = cx + localX * cosY;
+      const wz = zMid - localX * sinY;
+      railGrp.position.set(wx, cy, wz);
+      railGrp.rotation.y = yaw;
+      this.group.add(railGrp);
+      this.bridgeGroups.push(railGrp);
+      this.bridgeColliders.push({
+        x: wx,
+        z: wz,
+        yaw,
+        halfW: 0.32,
+        minL: -spanLen * 0.5,
+        maxL: spanLen * 0.5,
+        maxY: 1.45,
+      });
+    });
+
+    this.group.add(bridgeGrp);
   }
 
   private buildHighwayTraffic(materials: MaterialLibrary): void {
@@ -632,6 +779,19 @@ export class IndonesianScenery {
       };
       this.highwayTruckColliders.push(collider);
 
+      const damageRig = new VehicleDamageRig(grp, {
+        halfWidth: 1.18,
+        frontZ: 3.46,
+        rearZ: -3.54,
+        sideY: 1.48,
+        sideZ: -0.25,
+        sideLength: 5.2,
+        bumperFrontY: 0.72,
+        bumperRearY: 0.62,
+        frontBumperMesh: bumper,
+        rearBumperMesh: rearBumper,
+      });
+
       this.highwayTrucks.push({
         group: grp,
         wheels,
@@ -641,11 +801,21 @@ export class IndonesianScenery {
         baseSpeed: cfg.baseSpeed,
         curSpeed: cfg.baseSpeed,
         collider,
+        damageRig,
       });
     }
   }
 
-  public update(dt: number, excX: number, excZ: number, truckX: number, truckZ: number): void {
+  public update(
+    dt: number,
+    excX: number,
+    excZ: number,
+    truckX: number,
+    truckZ: number,
+    ambActive = false,
+    ambX = 0,
+    ambZ = 0,
+  ): void {
     const safeDt = Math.min(dt, 0.05);
     const loopHalf = 195;
 
@@ -653,13 +823,15 @@ export class IndonesianScenery {
       const rig = this.highwayTrucks[i];
       const cx = getHighwayCenterX(rig.z) + rig.laneOffsetX;
 
-      // Yield smoothly if player's Excavator or Dump Truck pulls onto/across the highway ahead
+      // Yield smoothly if player's Excavator, Dump Truck, or Emergency Ambulance uses/crosses the highway
       const dExc = Math.hypot(excX - cx, excZ - (rig.z + rig.dir * 8));
       const dTruck = Math.hypot(truckX - cx, truckZ - (rig.z + rig.dir * 8));
-      const blocked = dExc < 10.5 || dTruck < 11.5;
+      const dAmbAhead = ambActive ? Math.hypot(ambX - cx, ambZ - (rig.z + rig.dir * 11)) : 999;
+      const dAmbNear = ambActive ? Math.hypot(ambX - cx, ambZ - rig.z) : 999;
+      const blocked = dExc < 10.5 || dTruck < 11.5 || dAmbAhead < 14.5 || dAmbNear < 12.0;
 
       const targetSpeed = blocked ? 0 : rig.baseSpeed;
-      rig.curSpeed = THREE.MathUtils.damp(rig.curSpeed, targetSpeed, blocked ? 6.5 : 3.2, safeDt);
+      rig.curSpeed = THREE.MathUtils.damp(rig.curSpeed, targetSpeed, blocked ? 7.5 : 3.2, safeDt);
 
       rig.z += rig.dir * rig.curSpeed * safeDt;
       if (rig.z > loopHalf) rig.z = -loopHalf;
@@ -989,6 +1161,11 @@ export class IndonesianScenery {
 
       poleGrp.add(pole, crossArm, lampArm, lampHead);
       this.group.add(poleGrp);
+      this.staticPoleObstacles.push({
+        x: px,
+        z: pz,
+        radius: 0.36,
+      });
     }
   }
 
@@ -1092,6 +1269,7 @@ export class IndonesianScenery {
       const z = Math.sin(angle) * dist;
       if (isNearHouse(x, z, 8.0)) continue;
       if (isOnHighwayCorridor(x, z, 3.2)) continue;
+      if (isOnRiverCorridor(x, z, 3.4)) continue;
       if (isOnGoldMineZone(x, z, 3.2)) continue;
       if (isOnLoggingZone(x, z, 2.5)) continue;
       if (isOnPalmZone(x, z, 2.5)) continue;
@@ -1106,6 +1284,16 @@ export class IndonesianScenery {
       trunks.setMatrixAt(placed, _dummy.matrix);
       crowns.setMatrixAt(placed, _dummy.matrix);
       nuts.setMatrixAt(placed, _dummy.matrix);
+
+      if (Math.abs(x) <= 116 && Math.abs(z) <= 116) {
+        this.playableTreeObstacles.push({
+          x,
+          z,
+          radius: 0.34 * scale,
+          baseY: y - 0.18,
+          topY: y + 7.6 * scale,
+        });
+      }
 
       const g = 0.82 + rand() * 0.36;
       _color.setRGB(g * 0.92, g, g * 0.78);
@@ -1213,6 +1401,7 @@ export class IndonesianScenery {
 
       if (isNearHouse(x, z, 8.2)) continue;
       if (isOnHighwayCorridor(x, z, 3.6)) continue;
+      if (isOnRiverCorridor(x, z, 3.6)) continue;
       if (isOnGoldMineZone(x, z, 3.5)) continue;
       if (isOnLoggingZone(x, z, 2.5)) continue;
       if (isOnPalmZone(x, z, 2.8)) continue;
@@ -1227,6 +1416,16 @@ export class IndonesianScenery {
 
       trunks.setMatrixAt(placed, _dummy.matrix);
       canopies.setMatrixAt(placed, _dummy.matrix);
+
+      if (Math.abs(x) <= 116 && Math.abs(z) <= 116) {
+        this.playableTreeObstacles.push({
+          x,
+          z,
+          radius: 0.42 * scale,
+          baseY: y - 0.22,
+          topY: y + 5.2 * scale,
+        });
+      }
 
       const g = 0.76 + rand() * 0.44;
       const warm = 0.85 + rand() * 0.24;
@@ -1319,6 +1518,7 @@ export class IndonesianScenery {
         if (isNearHouse(x, z, 5.5)) continue;
       }
       if (isOnHighwayCorridor(x, z, 3.0)) continue;
+      if (isOnRiverCorridor(x, z, 2.8)) continue;
       if (isOnGoldMineZone(x, z, 2.8)) continue;
       if (isOnLoggingZone(x, z, 2.5)) continue;
       if (isOnPalmZone(x, z, 2.0)) continue;
@@ -1395,6 +1595,7 @@ export class IndonesianScenery {
       const z = Math.sin(a) * d;
       if (isNearHouse(x, z, 4.6)) continue;
       if (isOnHighwayCorridor(x, z, 2.5)) continue;
+      if (isOnRiverCorridor(x, z, 2.2)) continue;
       if (isOnGoldMineZone(x, z, 2.2)) continue;
       if (isOnLoggingZone(x, z, 1.5)) continue;
       if (isOnPalmZone(x, z, 1.5)) continue;
@@ -1428,8 +1629,55 @@ export class IndonesianScenery {
     return this.houseColliders;
   }
 
+  public getBridgeColliders(): readonly SceneryObbCollider[] {
+    return this.bridgeColliders;
+  }
+
   public getHighwayTruckColliders(): readonly SceneryObbCollider[] {
     return this.highwayTruckColliders;
+  }
+
+  public getStaticPoleObstacles(): readonly StaticPoleObstacle[] {
+    return this.staticPoleObstacles;
+  }
+
+  public getPlayableTreeObstacles(): readonly PlayableTreeObstacle[] {
+    return this.playableTreeObstacles;
+  }
+
+  public pointHitsPlayableTree(worldPos: THREE.Vector3, pad: number): boolean {
+    for (let i = 0; i < this.playableTreeObstacles.length; i++) {
+      const t = this.playableTreeObstacles[i];
+      if (worldPos.y < t.baseY - 0.3 || worldPos.y > t.topY + pad) continue;
+      const dx = worldPos.x - t.x;
+      const dz = worldPos.z - t.z;
+      const r = t.radius + pad;
+      if (dx * dx + dz * dz < r * r) return true;
+    }
+    return false;
+  }
+
+  public pointHitsBridgeRail(worldPos: THREE.Vector3, pad: number): boolean {
+    for (let i = 0; i < this.bridgeGroups.length; i++) {
+      const bg = this.bridgeGroups[i];
+      const dx = worldPos.x - bg.position.x;
+      const dz = worldPos.z - bg.position.z;
+      if (dx * dx + dz * dz > 120) continue;
+      bg.updateWorldMatrix(true, false);
+      _localPos.copy(worldPos);
+      bg.worldToLocal(_localPos);
+      const col = this.bridgeColliders[i];
+      if (
+        Math.abs(_localPos.x) < col.halfW + pad &&
+        _localPos.z > col.minL - pad &&
+        _localPos.z < col.maxL + pad &&
+        _localPos.y > -0.2 &&
+        _localPos.y < col.maxY + pad
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public pointHitsHouse(worldPos: THREE.Vector3, pad: number): boolean {
@@ -1478,7 +1726,44 @@ export class IndonesianScenery {
     return false;
   }
 
+  public applyDamageToHitHighwayTruck(
+    worldPos: THREE.Vector3,
+    pad: number,
+    severity = 0.9,
+  ): boolean {
+    for (let i = 0; i < this.highwayTrucks.length; i++) {
+      const rig = this.highwayTrucks[i];
+      const dx = worldPos.x - rig.group.position.x;
+      const dz = worldPos.z - rig.group.position.z;
+      if (dx * dx + dz * dz > 32) continue;
+      rig.group.updateWorldMatrix(true, false);
+      _localPos.copy(worldPos);
+      rig.group.worldToLocal(_localPos);
+      const col = rig.collider;
+      if (
+        Math.abs(_localPos.x) < col.halfW + pad &&
+        _localPos.z > col.minL - pad &&
+        _localPos.z < col.maxL + pad &&
+        _localPos.y > -0.15 &&
+        _localPos.y < col.maxY + pad
+      ) {
+        rig.damageRig.applyHit(worldPos, severity);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public resetHighwayTruckDamage(): void {
+    for (let i = 0; i < this.highwayTrucks.length; i++) {
+      this.highwayTrucks[i].damageRig.reset();
+    }
+  }
+
   public dispose(): void {
+    for (let i = 0; i < this.highwayTrucks.length; i++) {
+      this.highwayTrucks[i].damageRig.dispose();
+    }
     this.ownGeometries.forEach((g) => g.dispose());
     this.ownMaterials.forEach((m) => m.dispose());
   }

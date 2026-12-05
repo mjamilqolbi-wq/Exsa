@@ -629,6 +629,14 @@ export class DestructiblePropsManager {
     }
   }
 
+  public getBarriers(): readonly DestructibleBarrierItem[] {
+    return this.barriers;
+  }
+
+  public getSmallTrees(): readonly FallableSmallTreeItem[] {
+    return this.smallTrees;
+  }
+
   public dispose(): void {
     this.ownGeometries.forEach((g) => g.dispose());
     this.ownMaterials.forEach((m) => m.dispose());

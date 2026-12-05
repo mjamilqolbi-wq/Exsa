@@ -41,16 +41,39 @@ export class GoldMineComplex {
   private readonly goldBeaconRing: THREE.Mesh;
   private readonly quartzNodesMesh: THREE.InstancedMesh;
   private readonly goldNuggetsMesh: THREE.InstancedMesh;
+  private readonly sluiceGoldMesh: THREE.Mesh;
+  private readonly sprayDrops: THREE.Mesh[] = [];
 
   private readonly quartzRecords: OreNodeRecord[] = [];
   private readonly goldRecords: OreNodeRecord[] = [];
   private readonly structureEntries: Array<{ obj: THREE.Object3D; col: MineStructureCollider }> = [];
   private readonly structureColliders: MineStructureCollider[] = [];
 
+  private readonly washFoamMat: THREE.MeshStandardMaterial;
+  private readonly concentrateMat: THREE.MeshStandardMaterial;
+  private washBoostTimer = 0;
+
   private readonly ownGeometries: THREE.BufferGeometry[] = [];
   private readonly ownMaterials: THREE.Material[] = [];
 
   constructor(materials: MaterialLibrary, terrain: DynamicTerrain) {
+    this.washFoamMat = new THREE.MeshStandardMaterial({
+      color: 0xe0f2fe,
+      emissive: 0x38bdf8,
+      emissiveIntensity: 0.25,
+      transparent: true,
+      opacity: 0.65,
+      roughness: 0.2,
+    });
+    this.concentrateMat = new THREE.MeshStandardMaterial({
+      color: 0xfacc15,
+      emissive: 0xd97706,
+      emissiveIntensity: 0.15,
+      metalness: 0.78,
+      roughness: 0.24,
+    });
+    this.ownMaterials.push(this.washFoamMat, this.concentrateMat);
+
     // 1. Entrance Signboard at the base of the mountain ramp off the main highway
     this.buildEntranceSign(materials, terrain);
 
@@ -58,7 +81,9 @@ export class GoldMineComplex {
     this.buildMineTunnelPortal(materials, terrain);
 
     // 3. Composite Gold Trommel Wash Plant & Riffle Sluice Box
-    this.trommelDrum = this.buildTrommelWashPlant(materials, terrain);
+    const trommel = this.buildTrommelWashPlant(materials, terrain);
+    this.trommelDrum = trommel.drum;
+    this.sluiceGoldMesh = trommel.sluiceGold;
 
     // 4. Concentrate Sorting Shed, Gold Bullion Crates & Tripod Floodlight Towers
     this.buildSortingShedAndTowers(materials, terrain);
@@ -290,7 +315,10 @@ export class GoldMineComplex {
     this.structureEntries.push({ obj: portal, col: portalCol });
   }
 
-  private buildTrommelWashPlant(materials: MaterialLibrary, terrain: DynamicTerrain): THREE.Group {
+  private buildTrommelWashPlant(
+    materials: MaterialLibrary,
+    terrain: DynamicTerrain,
+  ): { drum: THREE.Group; sluiceGold: THREE.Mesh } {
     const tx = GOLD_TROMMEL_POS.x;
     const tz = GOLD_TROMMEL_POS.y;
     const ty = terrain.getHeightAt(tx, tz);
@@ -390,7 +418,7 @@ export class GoldMineComplex {
     sluice.position.set(0, 1.18, 2.25);
     sluice.rotation.x = 0.16;
     sluice.castShadow = true;
-    const sluiceGold = new THREE.Mesh(sluiceGoldGeo, materials.goldMetal);
+    const sluiceGold = new THREE.Mesh(sluiceGoldGeo, this.concentrateMat);
     sluiceGold.position.set(0, 1.29, 2.25);
     sluiceGold.rotation.x = 0.16;
     plant.add(sluice, sluiceGold);
@@ -406,6 +434,16 @@ export class GoldMineComplex {
     waterPipe.rotation.x = Math.PI / 2;
     plant.add(motor, exhaust, waterPipe);
 
+    // High-pressure wash spray droplets inside hopper & sluice chute
+    const sprayDropGeo = new THREE.SphereGeometry(0.065, 6, 6);
+    this.ownGeometries.push(sprayDropGeo);
+    for (let i = 0; i < 10; i++) {
+      const drop = new THREE.Mesh(sprayDropGeo, this.washFoamMat);
+      drop.position.set(-0.55 + (i % 5) * 0.27, 2.2 - (i >= 5 ? 0.55 : 0), i < 5 ? -1.45 + i * 0.28 : 1.55 + (i - 5) * 0.34);
+      plant.add(drop);
+      this.sprayDrops.push(drop);
+    }
+
     this.group.add(plant);
     const plantCol: MineStructureCollider = {
       x: tx,
@@ -418,7 +456,7 @@ export class GoldMineComplex {
     };
     this.structureColliders.push(plantCol);
     this.structureEntries.push({ obj: plant, col: plantCol });
-    return drumGroup;
+    return { drum: drumGroup, sluiceGold };
   }
 
   private buildSortingShedAndTowers(materials: MaterialLibrary, terrain: DynamicTerrain): void {
@@ -748,8 +786,33 @@ export class GoldMineComplex {
     return false;
   }
 
+  public triggerHopperWash(): void {
+    this.washBoostTimer = 3.2;
+  }
+
   public update(dt: number, elapsedSec: number): void {
-    this.trommelDrum.rotation.z += dt * 1.65;
+    if (this.washBoostTimer > 0) {
+      this.washBoostTimer = Math.max(0, this.washBoostTimer - dt);
+    }
+    const washActive = this.washBoostTimer > 0;
+    this.trommelDrum.rotation.z += dt * (washActive ? 2.95 : 1.65);
+
+    this.concentrateMat.emissiveIntensity = washActive
+      ? 0.45 + 0.35 * Math.sin(elapsedSec * 11.0)
+      : 0.15;
+    this.washFoamMat.opacity = washActive ? 0.85 : 0.42;
+    this.sluiceGoldMesh.scale.y = washActive ? 1.18 + 0.08 * Math.sin(elapsedSec * 9.0) : 1.0;
+
+    const dropSpeed = washActive ? 9.5 : 4.2;
+    for (let i = 0; i < this.sprayDrops.length; i++) {
+      const d = this.sprayDrops[i];
+      const phase = (elapsedSec * dropSpeed + i * 0.72) % 1;
+      const isHopper = i < 5;
+      d.position.y = isHopper ? 2.55 - phase * 0.75 : 1.68 - phase * 0.42;
+      const sc = washActive ? 1.15 + phase * 0.6 : 0.65 + phase * 0.25;
+      d.scale.setScalar(sc);
+    }
+
     const ringMat = this.goldBeaconRing.material as THREE.MeshBasicMaterial;
     ringMat.opacity = 0.45 + 0.25 * Math.sin(elapsedSec * 2.4);
   }

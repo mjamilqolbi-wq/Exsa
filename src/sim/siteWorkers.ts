@@ -68,6 +68,15 @@ export interface WorkerThreatContext {
   fleetColliders: readonly FleetVehicleCollider[];
 }
 
+export interface WorkerEmergencyContext {
+  active: boolean;
+  victimX: number;
+  victimZ: number;
+  ambulanceX: number;
+  ambulanceZ: number;
+  victimLoadedOnStretcher: boolean;
+}
+
 export class SiteWorkersManager {
   public readonly group = new THREE.Group();
 
@@ -657,6 +666,48 @@ export class SiteWorkersManager {
     return this.injuredCount;
   }
 
+  public getDownedVictimSnapshot(): {
+    x: number;
+    z: number;
+    yaw: number;
+    helmet: 'white' | 'yellow' | 'blue';
+    vest: 'orange' | 'lime';
+  } | null {
+    for (let i = 0; i < this.workers.length; i++) {
+      const w = this.workers[i];
+      if (w.state === 'down') {
+        return {
+          x: w.x,
+          z: w.z,
+          yaw: w.yaw,
+          helmet: w.config.helmet,
+          vest: w.config.vest,
+        };
+      }
+    }
+    return null;
+  }
+
+  public finishEvacuation(terrain: DynamicTerrain): void {
+    for (let i = 0; i < this.workers.length; i++) {
+      const w = this.workers[i];
+      if (w.state === 'down') {
+        w.state = 'active';
+        w.downTimer = 0;
+        w.x = w.homeX;
+        w.z = w.homeZ;
+        w.yaw = w.config.yaw;
+        w.patrolIdx = 1;
+        w.root.visible = true;
+        const gy = terrain.getHeightAt(w.x, w.z);
+        w.root.position.set(w.x, gy, w.z);
+        w.root.rotation.set(0, w.yaw, 0);
+        w.helmetGroup.position.set(0, 0, 0);
+        w.helmetGroup.rotation.set(0, 0, 0);
+      }
+    }
+  }
+
   public resetAll(terrain: DynamicTerrain): void {
     this.injuredCount = 0;
     this.newlyHitCount = 0;
@@ -669,6 +720,7 @@ export class SiteWorkersManager {
       w.yaw = w.config.yaw;
       w.patrolIdx = 1;
       w.isYielding = false;
+      w.root.visible = true;
       const gy = terrain.getHeightAt(w.x, w.z);
       w.root.position.set(w.x, gy, w.z);
       w.root.rotation.set(0, w.yaw, 0);
@@ -682,14 +734,37 @@ export class SiteWorkersManager {
     elapsedSec: number,
     terrain: DynamicTerrain,
     threats?: WorkerThreatContext,
+    emergency?: WorkerEmergencyContext,
   ): number {
     this.newlyHitCount = 0;
+
+    // Count active watching crowd slots when an ambulance evacuation is underway
+    let activeObserverIdx = 0;
+    let totalActiveObservers = 0;
+    if (emergency?.active) {
+      for (let i = 0; i < this.workers.length; i++) {
+        if (this.workers[i].state === 'active') totalActiveObservers++;
+      }
+    }
 
     for (let i = 0; i < this.workers.length; i++) {
       const w = this.workers[i];
       const t = elapsedSec + w.config.phaseOffset;
 
       if (w.state === 'down') {
+        if (emergency?.active) {
+          if (emergency.victimLoadedOnStretcher) {
+            w.root.visible = false;
+          } else {
+            w.root.visible = true;
+            const gy = terrain.getHeightAt(w.x, w.z);
+            w.root.position.set(w.x, gy + 0.14, w.z);
+            w.root.rotation.set(Math.PI * 0.47, w.yaw, w.fallSide * 0.18);
+            w.helmetGroup.position.set(w.fallSide * 0.34, -1.32, 0.24);
+            w.helmetGroup.rotation.set(0.4, 0.3, w.fallSide * 0.72);
+          }
+          continue;
+        }
         w.downTimer -= dt;
         if (w.downTimer <= 0) {
           w.state = 'active';
@@ -697,6 +772,7 @@ export class SiteWorkersManager {
           w.z = w.homeZ;
           w.yaw = w.config.yaw;
           w.patrolIdx = 1;
+          w.root.visible = true;
           const gy = terrain.getHeightAt(w.x, w.z);
           w.root.position.set(w.x, gy, w.z);
           w.root.rotation.set(0, w.yaw, 0);
@@ -710,6 +786,102 @@ export class SiteWorkersManager {
           w.helmetGroup.rotation.set(0.4, 0.3, w.fallSide * 0.72);
           continue;
         }
+      }
+
+      // During ambulance evacuation: all uninjured site workers pause normal tasks & gather around to watch!
+      if (emergency?.active) {
+        const mySlot = activeObserverIdx++;
+        const ambDx = emergency.ambulanceX - emergency.victimX;
+        const ambDz = emergency.ambulanceZ - emergency.victimZ;
+        const baseAwayAngle =
+          Math.hypot(ambDx, ambDz) > 0.2
+            ? Math.atan2(-ambDx, -ambDz)
+            : 0;
+        const span = Math.PI * 1.18;
+        const frac = totalActiveObservers > 1 ? mySlot / (totalActiveObservers - 1) - 0.5 : 0;
+        const slotAngle = baseAwayAngle + frac * span;
+        const ringR = 5.6 + (mySlot % 2) * 1.4;
+        let targetX = emergency.victimX + Math.sin(slotAngle) * ringR;
+        let targetZ = emergency.victimZ + Math.cos(slotAngle) * ringR;
+
+        // Keep safe clearance around parked/moving ambulance
+        const dAmb = Math.hypot(targetX - emergency.ambulanceX, targetZ - emergency.ambulanceZ);
+        if (dAmb < 4.2 && dAmb > 0.05) {
+          targetX = emergency.ambulanceX + ((targetX - emergency.ambulanceX) / dAmb) * 4.4;
+          targetZ = emergency.ambulanceZ + ((targetZ - emergency.ambulanceZ) / dAmb) * 4.4;
+        }
+
+        const dxT = targetX - w.x;
+        const dzT = targetZ - w.z;
+        const distT = Math.hypot(dxT, dzT);
+        let isGatheringWalk = false;
+
+        if (distT > 0.35) {
+          const moveSpd = 2.75;
+          const step = Math.min(distT, moveSpd * dt);
+          const walkYaw = Math.atan2(dxT, dzT);
+          w.yaw = this.turnTowards(w.yaw, walkYaw, 7.0, dt);
+          w.x += (dxT / distT) * step;
+          w.z += (dzT / distT) * step;
+          w.walkPhase += dt * moveSpd * 4.4;
+          isGatheringWalk = true;
+        } else {
+          // Turn directly toward victim/stretcher or departing ambulance
+          const focusX = emergency.victimLoadedOnStretcher ? emergency.ambulanceX : emergency.victimX;
+          const focusZ = emergency.victimLoadedOnStretcher ? emergency.ambulanceZ : emergency.victimZ;
+          const lookYaw = Math.atan2(focusX - w.x, focusZ - w.z);
+          w.yaw = this.turnTowards(w.yaw, lookYaw, 5.5, dt);
+        }
+
+        // Prevent gathering workers from walking through the ambulance body
+        const curAmbDx = w.x - emergency.ambulanceX;
+        const curAmbDz = w.z - emergency.ambulanceZ;
+        const curAmbDist = Math.hypot(curAmbDx, curAmbDz);
+        if (curAmbDist < 3.45 && curAmbDist > 0.01) {
+          w.x = emergency.ambulanceX + (curAmbDx / curAmbDist) * 3.45;
+          w.z = emergency.ambulanceZ + (curAmbDz / curAmbDist) * 3.45;
+        }
+
+        const gy = terrain.getHeightAt(w.x, w.z);
+        w.root.position.set(w.x, gy, w.z);
+        w.root.rotation.set(0, w.yaw, 0);
+
+        if (isGatheringWalk) {
+          const s = Math.sin(w.walkPhase);
+          const c = Math.cos(w.walkPhase);
+          w.hipGroup.position.y = 0.86 + Math.abs(c) * 0.035;
+          w.leftLeg.rotation.x = s * 0.44;
+          w.rightLeg.rotation.x = -s * 0.44;
+          w.leftKnee.rotation.x = Math.max(0, -s * 0.50);
+          w.rightKnee.rotation.x = Math.max(0, s * 0.50);
+          w.torsoGroup.rotation.set(0.06, -s * 0.06, 0);
+          w.headGroup.rotation.set(0, 0, 0);
+          w.leftArm.rotation.set(-s * 0.4, 0, 0.08);
+          w.rightArm.rotation.set(s * 0.4, 0, -0.08);
+          w.leftElbow.rotation.x = -0.28;
+          w.rightElbow.rotation.x = -0.28;
+        } else {
+          // Concerned attentive spectator stance watching paramedics & ambulance
+          w.hipGroup.position.y = 0.86;
+          w.leftLeg.rotation.x = THREE.MathUtils.damp(w.leftLeg.rotation.x, 0, 10, dt);
+          w.rightLeg.rotation.x = THREE.MathUtils.damp(w.rightLeg.rotation.x, 0, 10, dt);
+          w.leftKnee.rotation.x = THREE.MathUtils.damp(w.leftKnee.rotation.x, 0, 10, dt);
+          w.rightKnee.rotation.x = THREE.MathUtils.damp(w.rightKnee.rotation.x, 0, 10, dt);
+          w.torsoGroup.rotation.set(0.05, Math.sin(t * 0.65) * 0.05, 0);
+          w.headGroup.rotation.set(0.08 + Math.sin(t * 0.9) * 0.04, Math.sin(t * 0.55) * 0.14, 0);
+          if (i % 3 === 0) {
+            w.rightArm.rotation.set(-0.62, 0, -0.18);
+            w.rightElbow.rotation.x = -1.25;
+            w.leftArm.rotation.set(-0.15, 0, 0.10);
+            w.leftElbow.rotation.x = -0.35;
+          } else {
+            w.leftArm.rotation.set(-0.44, 0, 0.14);
+            w.leftElbow.rotation.x = -0.75;
+            w.rightArm.rotation.set(-0.44, 0, -0.14);
+            w.rightElbow.rotation.x = -0.75;
+          }
+        }
+        continue;
       }
 
       // 0. Detect direct impact by moving excavator chassis or swinging bucket/arm

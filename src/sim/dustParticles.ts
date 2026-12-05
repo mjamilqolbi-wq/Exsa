@@ -319,6 +319,45 @@ export class BucketDustSystem {
     this.colorsDirty = true;
   }
 
+  public emitWaterSplash(
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    startSize = 0.24,
+    endSize = 0.68,
+    maxLife = 0.58,
+    baseAlpha = 0.42,
+  ): void {
+    const idx = this.cursor;
+    const p = this.pool[idx];
+    this.cursor = (this.cursor + 1) % DUST_CAPACITY;
+
+    p.active = true;
+    p.isSmoke = false;
+    p.age = 0;
+    p.maxLife = maxLife;
+    p.x = x;
+    p.y = y;
+    p.z = z;
+    p.vx = vx;
+    p.vy = vy;
+    p.vz = vz;
+    p.startSize = startSize;
+    p.endSize = endSize;
+    p.baseAlpha = baseAlpha;
+    p.rotation = Math.random() * Math.PI * 2;
+    p.rotSpeed = (Math.random() - 0.5) * 2.4;
+
+    const foam = Math.random();
+    p.r = THREE.MathUtils.lerp(0.68, 0.94, foam);
+    p.g = THREE.MathUtils.lerp(0.86, 0.97, foam);
+    p.b = THREE.MathUtils.lerp(0.92, 1.0, foam);
+    this.colorsDirty = true;
+  }
+
   /**
    * Spawn a buoyant diesel exhaust smoke puff from the excavator muffler stack.
    * soot in [0..1]: 0 = light idle bluish-gray haze, 1 = thick dark soot during crank/heavy load.

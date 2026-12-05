@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { MaterialLibrary } from './materials';
 import { DynamicTerrain, PALM_ZONE_CENTER, PALM_ZONE_RADIUS } from './terrainPhysics';
+import { SceneryObbCollider } from './indonesianScenery';
 
 export type PalmStage = 'standing' | 'felled' | 'cut_logs' | 'mulched';
 
@@ -31,6 +32,7 @@ interface PalmTreeEntity {
   cutHits: number; // hits needed after felled -> cut_logs (1 strong hit)
   mulchHits: number; // hits needed after cut_logs -> mulched (2 hits)
   hitCooldown: number;
+  wobbleTimer: number;
   rootGroup: THREE.Group;
   stumpMesh: THREE.Mesh;
   upperTreePivot: THREE.Group;
@@ -59,10 +61,12 @@ export class PalmPlantationSystem {
   public readonly group = new THREE.Group();
   private readonly trees: PalmTreeEntity[] = [];
   private readonly standingObstacles: PalmObstacle[] = [];
+  private readonly fallenObstacles: PalmObstacle[] = [];
   private readonly ownGeometries: THREE.BufferGeometry[] = [];
   private readonly ownMaterials: THREE.Material[] = [];
 
   private readonly beaconRing: THREE.Mesh;
+  private signCollider!: SceneryObbCollider;
 
   constructor(materials: MaterialLibrary, terrain: DynamicTerrain) {
     this.buildPlantationSignAndMarkers(materials, terrain);
@@ -99,6 +103,15 @@ export class PalmPlantationSystem {
     board.position.set(0, 2.35, 0.03);
     signGrp.add(frame, board);
     this.group.add(signGrp);
+    this.signCollider = {
+      x: sx,
+      z: sz,
+      yaw: signGrp.rotation.y,
+      halfW: 1.48,
+      minL: -0.35,
+      maxL: 0.35,
+      maxY: 3.1,
+    };
 
     // Perimeter green/yellow stakes marking Kebun Sawit clearing
     for (let i = 0; i < 8; i++) {
@@ -316,6 +329,7 @@ export class PalmPlantationSystem {
         cutHits: 0,
         mulchHits: 0,
         hitCooldown: 0,
+        wobbleTimer: 0,
         rootGroup,
         stumpMesh,
         upperTreePivot,
@@ -324,6 +338,10 @@ export class PalmPlantationSystem {
         mulchGroup,
       });
     });
+  }
+
+  public getSignCollider(): SceneryObbCollider {
+    return this.signCollider;
   }
 
   public getStandingObstacles(): readonly PalmObstacle[] {
@@ -340,6 +358,27 @@ export class PalmPlantationSystem {
       }
     }
     return this.standingObstacles;
+  }
+
+  public getFallenTrunkObstacles(): readonly PalmObstacle[] {
+    this.fallenObstacles.length = 0;
+    for (let i = 0; i < this.trees.length; i++) {
+      const t = this.trees[i];
+      if ((t.stage === 'felled' && t.fallProgress > 0.35) || t.stage === 'cut_logs') {
+        const sinF = Math.sin(t.fallYaw);
+        const cosF = Math.cos(t.fallYaw);
+        const spans = [1.2, 2.5, 3.85];
+        for (let s = 0; s < spans.length; s++) {
+          this.fallenObstacles.push({
+            x: t.x + sinF * spans[s],
+            z: t.z + cosF * spans[s],
+            radius: 0.42,
+            topY: t.groundY + 0.72,
+          });
+        }
+      }
+    }
+    return this.fallenObstacles;
   }
 
   public applyPushesAndStrikes(
@@ -364,6 +403,14 @@ export class PalmPlantationSystem {
       if (t.hitCooldown > 0) {
         t.hitCooldown = Math.max(0, t.hitCooldown - dt);
       }
+      if (t.wobbleTimer > 0) {
+        t.wobbleTimer = Math.max(0, t.wobbleTimer - dt);
+        if (t.stage === 'standing') {
+          t.upperTreePivot.rotation.z = Math.sin(t.wobbleTimer * 36) * 0.065 * (t.wobbleTimer / 0.35);
+        }
+      } else if (t.stage === 'standing' && t.upperTreePivot.rotation.z !== 0) {
+        t.upperTreePivot.rotation.z = 0;
+      }
 
       // Animate tipping fall once felled
       if (t.stage === 'felled' && t.fallProgress < 1) {
@@ -383,6 +430,7 @@ export class PalmPlantationSystem {
 
         if (distE < 2.35 && excSpeed > 0.45) {
           t.pushHealth -= dt * (0.65 + excSpeed * 0.25);
+          t.wobbleTimer = 0.28;
           struckStanding = true;
           _tmpVec.set(t.x, t.groundY + 1.1, t.z);
           if (t.pushHealth <= 0) {
@@ -402,6 +450,7 @@ export class PalmPlantationSystem {
               if (armSpeed > 0.45 && t.hitCooldown <= 0) {
                 t.pushHealth -= 0.56;
                 t.hitCooldown = 0.42;
+                t.wobbleTimer = 0.35;
                 struckStanding = true;
                 _tmpVec.copy(pt);
                 if (t.pushHealth <= 0) {
@@ -420,7 +469,12 @@ export class PalmPlantationSystem {
           t.stage = 'felled';
           t.fallProgress = 0.04;
           t.hitCooldown = 0.75;
+          t.wobbleTimer = 0;
+          t.upperTreePivot.rotation.z = 0;
           felledNow++;
+          impactHit = true;
+          _impactOut.copy(_tmpVec);
+        } else if (struckStanding && !impactHit && t.wobbleTimer > 0.26) {
           impactHit = true;
           _impactOut.copy(_tmpVec);
         }
@@ -508,6 +562,7 @@ export class PalmPlantationSystem {
       t.cutHits = 0;
       t.mulchHits = 0;
       t.hitCooldown = 0;
+      t.wobbleTimer = 0;
       t.fallYaw = ((i * 1.43) % (Math.PI * 2));
       t.upperTreePivot.visible = true;
       t.upperTreePivot.rotation.set(0, t.fallYaw, 0);

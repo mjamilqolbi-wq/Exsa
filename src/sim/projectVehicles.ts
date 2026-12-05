@@ -67,6 +67,11 @@ export interface FleetBlockerContext {
   truckObb: Obb2D;
   officeObb: Obb2D;
   armPoints: readonly THREE.Vector3[];
+  staticBuildings?: readonly { x: number; z: number; yaw: number; halfW: number; minL: number; maxL: number; maxY: number }[];
+  boulders?: readonly { x: number; z: number; radius: number }[];
+  palms?: readonly { x: number; z: number; radius: number }[];
+  trees?: readonly { x: number; z: number; radius: number }[];
+  drums?: readonly { x: number; z: number }[];
 }
 
 function buildSeatDriver(
@@ -1923,6 +1928,8 @@ export class ProjectFleetManager {
       driverHead: driver.head,
       steerWheel: driver.steeringWheel,
       beaconMat,
+      frontBumper: fBumper,
+      rearBumper: rBumper,
     };
   }
 
@@ -2329,7 +2336,10 @@ export class ProjectFleetManager {
     this.wheelLoader.add(pile);
   }
 
-  private buildProjectPickup(materials: MaterialLibrary): void {
+  private buildProjectPickup(materials: MaterialLibrary): {
+    frontBumper: THREE.Mesh;
+    rearBumper: THREE.Mesh;
+  } {
     const bodyMat = new THREE.MeshPhysicalMaterial({
       color: 0xf8fafc,
       metalness: 0.22,
@@ -2533,6 +2543,11 @@ export class ProjectFleetManager {
       cone.castShadow = true;
       this.pickupTruck.add(cone);
     });
+
+    return {
+      frontBumper: bullbar,
+      rearBumper,
+    };
   }
 
   private snapVehicleToTerrain(
@@ -2549,11 +2564,11 @@ export class ProjectFleetManager {
 
     const hl = 2.0;
     const hw = 1.05;
-    const hF = terrain.getHeightAt(x + _fwd.x * hl, z + _fwd.z * hl);
-    const hB = terrain.getHeightAt(x - _fwd.x * hl, z - _fwd.z * hl);
-    const hL = terrain.getHeightAt(x + _right.x * hw, z + _right.z * hw);
-    const hR = terrain.getHeightAt(x - _right.x * hw, z - _right.z * hw);
-    const hC = terrain.getHeightAt(x, z);
+    const hF = terrain.getDriveableSurfaceY(x + _fwd.x * hl, z + _fwd.z * hl);
+    const hB = terrain.getDriveableSurfaceY(x - _fwd.x * hl, z - _fwd.z * hl);
+    const hL = terrain.getDriveableSurfaceY(x + _right.x * hw, z + _right.z * hw);
+    const hR = terrain.getDriveableSurfaceY(x - _right.x * hw, z - _right.z * hw);
+    const hC = terrain.getDriveableSurfaceY(x, z);
 
     obj.position.set(x, Math.max(hC, (hF + hB + hL + hR) * 0.25), z);
     obj.rotation.order = 'YXZ';
@@ -2581,6 +2596,57 @@ export class ProjectFleetManager {
       for (let i = 0; i < blockers.armPoints.length; i++) {
         if (pointHitsObb3D(blockers.armPoints[i], testObb, baseY, maxHeight, 0.25)) {
           return true;
+        }
+      }
+      if (blockers.staticBuildings) {
+        for (let i = 0; i < blockers.staticBuildings.length; i++) {
+          const b = blockers.staticBuildings[i];
+          if (b.maxY <= 2.2) continue;
+          const dx = testObb.cx - b.x;
+          const dz = testObb.cz - b.z;
+          if (dx * dx + dz * dz > 196) continue;
+          setObb2D(_obbB, b.x, b.z, b.yaw, b.halfW, b.minL, b.maxL);
+          if (solveObbOverlap2D(testObb, _obbB, _mtv)) return true;
+        }
+      }
+      if (blockers.boulders) {
+        for (let i = 0; i < blockers.boulders.length; i++) {
+          const bo = blockers.boulders[i];
+          const dx = testObb.cx - bo.x;
+          const dz = testObb.cz - bo.z;
+          if (dx * dx + dz * dz > 36) continue;
+          setObb2D(_obbB, bo.x, bo.z, 0, bo.radius, -bo.radius, bo.radius);
+          if (solveObbOverlap2D(testObb, _obbB, _mtv)) return true;
+        }
+      }
+      if (blockers.palms) {
+        for (let i = 0; i < blockers.palms.length; i++) {
+          const p = blockers.palms[i];
+          const dx = testObb.cx - p.x;
+          const dz = testObb.cz - p.z;
+          if (dx * dx + dz * dz > 30) continue;
+          setObb2D(_obbB, p.x, p.z, 0, p.radius, -p.radius, p.radius);
+          if (solveObbOverlap2D(testObb, _obbB, _mtv)) return true;
+        }
+      }
+      if (blockers.trees) {
+        for (let i = 0; i < blockers.trees.length; i++) {
+          const t = blockers.trees[i];
+          const dx = testObb.cx - t.x;
+          const dz = testObb.cz - t.z;
+          if (dx * dx + dz * dz > 30) continue;
+          setObb2D(_obbB, t.x, t.z, 0, t.radius, -t.radius, t.radius);
+          if (solveObbOverlap2D(testObb, _obbB, _mtv)) return true;
+        }
+      }
+      if (blockers.drums) {
+        for (let i = 0; i < blockers.drums.length; i++) {
+          const d = blockers.drums[i];
+          const dx = testObb.cx - d.x;
+          const dz = testObb.cz - d.z;
+          if (dx * dx + dz * dz > 24) continue;
+          setObb2D(_obbB, d.x, d.z, 0, 0.44, -0.44, 0.44);
+          if (solveObbOverlap2D(testObb, _obbB, _mtv)) return true;
         }
       }
     }
@@ -2821,6 +2887,42 @@ export class ProjectFleetManager {
     return false;
   }
 
+  public applyDamageToHitVehicle(
+    worldPos: THREE.Vector3,
+    pad: number,
+    severity = 0.9,
+  ): boolean {
+    if (this.pointHitsVehicleMesh(this.patrolTruck, worldPos, 1.40, -3.72, 3.45, 2.95, pad)) {
+      this.damageRigs[0]?.applyHit(worldPos, severity);
+      return true;
+    }
+    if (this.pointHitsVehicleMesh(this.compactor, worldPos, 1.18, -2.40, 2.42, 3.10, pad)) {
+      this.damageRigs[1]?.applyHit(worldPos, severity);
+      return true;
+    }
+    if (
+      this.pointHitsVehicleMesh(this.wheelLoader, worldPos, 1.42, -2.22, 2.28, 3.30, pad) ||
+      this.pointHitsVehicleMesh(this.wheelLoader, worldPos, 1.38, 2.20, 3.84, 1.98, pad)
+    ) {
+      this.damageRigs[2]?.applyHit(worldPos, severity);
+      return true;
+    }
+    if (
+      this.pointHitsVehicleMesh(this.pickupTruck, worldPos, 1.08, -2.60, 2.48, 1.25, pad) ||
+      this.pointHitsVehicleMesh(this.pickupTruck, worldPos, 0.98, -0.82, 1.05, 1.88, pad)
+    ) {
+      this.damageRigs[3]?.applyHit(worldPos, severity);
+      return true;
+    }
+    return false;
+  }
+
+  public resetVisualDamage(): void {
+    for (let i = 0; i < this.damageRigs.length; i++) {
+      this.damageRigs[i].reset();
+    }
+  }
+
   public getColliders(): readonly FleetVehicleCollider[] {
     return this.colliders;
   }
@@ -2835,6 +2937,7 @@ export class ProjectFleetManager {
   }
 
   public dispose(): void {
+    this.damageRigs.forEach((d) => d.dispose());
     this.ownGeometries.forEach((g) => g.dispose());
     this.ownMaterials.forEach((m) => m.dispose());
   }

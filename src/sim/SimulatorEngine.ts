@@ -24,7 +24,7 @@ import {
   WorkContract,
 } from '../types/simulator';
 import { createMaterialLibrary, MaterialLibrary } from './materials';
-import { DynamicTerrain } from './terrainPhysics';
+import { DynamicTerrain, getRiverSurfaceY, isOnHighwayBridge, isOnRiverCorridor } from './terrainPhysics';
 import { ExcavatorModel } from './excavatorModel';
 import { ObstacleHitKind, QuarryEnvironment } from './environmentProps';
 import { ExcavatorAudioEngine } from './audioEngine';
@@ -32,6 +32,8 @@ import { BucketDustSystem } from './dustParticles';
 import { FleetBlockerContext } from './projectVehicles';
 import { createObb2D, Mtv2D, Obb2D, pointHitsObb3D, setObb2D, solveObbOverlap2D } from './vehicleCollision';
 import { ExcavatorTrackMarks } from './trackMarks';
+import { AmbulanceObstacleContext, AmbulanceRescueSystem, AmbulanceStatus } from './ambulanceRescue';
+import { DestructibleImpactResult } from './destructibleProps';
 
 // Pre-allocated math helpers (Zero GC in render loop)
 const _teethPos = new THREE.Vector3();
@@ -77,6 +79,17 @@ const _vehObb = createObb2D();
 const _officeObb = createObb2D();
 const _mtv: Mtv2D = { x: 0, z: 0 };
 const _armPoints: THREE.Vector3[] = Array.from({ length: 13 }, () => new THREE.Vector3());
+const _ambCamPos = new THREE.Vector3();
+const _ambCamLook = new THREE.Vector3();
+const _smokePos = new THREE.Vector3();
+const _leakPos = new THREE.Vector3();
+const _fleetBlockers: FleetBlockerContext = {
+  excChassisObb: _excChassisObb,
+  excTurretObb: _excTurretObb,
+  truckObb: _truckObb,
+  officeObb: _officeObb,
+  armPoints: _armPoints,
+};
 
 setObb2D(_officeObb, -24, -4, 0.35, 3.25, -1.55, 1.55);
 
@@ -111,6 +124,7 @@ export class SimulatorEngine {
   private readonly environment: QuarryEnvironment;
   private readonly dustSystem: BucketDustSystem;
   private readonly trackMarks: ExcavatorTrackMarks;
+  private readonly ambulanceRescue: AmbulanceRescueSystem;
   public readonly audio: ExcavatorAudioEngine;
 
   // Lighting & Sky
@@ -236,6 +250,38 @@ export class SimulatorEngine {
   private lastExcMoveSpeed = 0;
   private lastArmStrikeSpeed = 0;
   private contractTruckProgressM3 = 0;
+  private bodyImpactSeverity = 0;
+  private overheatSmokeAccum = 0;
+  private hydraulicLeakAccum = 0;
+  private riverSplashAccum = 0;
+  private truckSplashAccum = 0;
+  private zoneStakeTimer = 0;
+  private readonly handleWoodImpact = (pos: THREE.Vector3): void => {
+    if (this.collisionSoundCooldown <= 0) {
+      this.collisionSoundCooldown = 0.22;
+      this.audio.triggerImpactSound(0.62, 'wood');
+    }
+    this.dustSystem.emitBurst(pos.x, pos.y + 0.12, pos.z, 5, 0.38, 0.08, 0.35, 0.15, 1.05, 0.9, 0.24, 0.32);
+  };
+  private ambulanceStatus: AmbulanceStatus = {
+    active: false,
+    phase: 'idle',
+    phaseLabel: '',
+    remainingSec: 0,
+    victimLoadedOnStretcher: false,
+    ambulanceX: 0,
+    ambulanceZ: 0,
+    victimX: 0,
+    victimZ: 0,
+    distanceToExcavator: 999,
+  };
+  private readonly destructibleHitResult: DestructibleImpactResult = {
+    hitKind: null,
+    soundKind: 'metal',
+    impactPos: null,
+    brokenBarrierNow: false,
+    felledTreeNow: false,
+  };
 
   // Interactive Cab Camera Free-Look & Cab Mechanisms State
   private engineState: EngineState = 'off';
@@ -471,6 +517,12 @@ export class SimulatorEngine {
 
     this.trackMarks = new ExcavatorTrackMarks(this.materials);
     this.scene.add(this.trackMarks.mesh);
+
+    this.ambulanceRescue = new AmbulanceRescueSystem(
+      this.materials,
+      this.renderer.capabilities.getMaxAnisotropy(),
+    );
+    this.scene.add(this.ambulanceRescue.group);
 
     this.audio = new ExcavatorAudioEngine();
 
@@ -828,6 +880,11 @@ export class SimulatorEngine {
   }
 
   public selectContract(contractId: string, teleport = true): void {
+    if (this.ambulanceRescue.isActive()) {
+      this.setNotice('Aktivitas proyek dihentikan sementara selama evakuasi korban oleh Ambulans RS Islam!');
+      this.emitTelemetry();
+      return;
+    }
     const next = WORK_CONTRACTS.find((c) => c.id === contractId) ?? WORK_CONTRACTS[0];
     this.activeContractId = next.id;
     this.terrain.prepareJobZone(next.kind);
@@ -974,14 +1031,17 @@ export class SimulatorEngine {
       this.recentDamagedParts = this.recentDamagedParts.filter((p) => p !== 'teeth');
     } else if (partId === 'hydraulic') {
       this.hydraulicWearPct = 100;
+      this.bodyImpactSeverity *= 0.55;
       this.recentDamagedParts = this.recentDamagedParts.filter((p) => p !== 'hydraulic');
     } else if (partId === 'engine') {
       this.engineWearPct = 100;
+      this.bodyImpactSeverity *= 0.45;
       this.recentDamagedParts = this.recentDamagedParts.filter((p) => p !== 'engine');
     } else {
       this.teethWearPct = 100;
       this.hydraulicWearPct = 100;
       this.engineWearPct = 100;
+      this.bodyImpactSeverity = 0;
       this.recentDamagedParts = [];
       this.recentDamageTimer = 0;
     }
@@ -1072,6 +1132,11 @@ export class SimulatorEngine {
       return false;
     }
     this.audio.init();
+    if (this.ambulanceRescue.isActive()) {
+      this.setNotice('Aktivitas dihentikan sementara selama proses evakuasi korban!');
+      this.emitTelemetry();
+      return false;
+    }
     if (this.isTippedOver) {
       this.setNotice('Ekskavator terguling! Panggil Ekskavator Derek terlebih dahulu.');
       this.emitTelemetry();
@@ -1194,6 +1259,12 @@ export class SimulatorEngine {
 
   public toggleEngineStarter(): EngineState {
     this.audio.init();
+    if (this.ambulanceRescue.isActive()) {
+      this.audio.triggerSwitchClick();
+      this.setNotice('Aktivitas proyek dihentikan sementara selama evakuasi korban ke RS Islam!', 4.5);
+      this.emitTelemetry();
+      return this.engineState;
+    }
     if (this.isTippedOver) {
       this.audio.triggerSwitchClick();
       this.setNotice('Ekskavator terguling! Panggil Ekskavator Derek terlebih dahulu.', 6.0);
@@ -1223,6 +1294,11 @@ export class SimulatorEngine {
   public toggleVehicleControl(): VehicleControlMode {
     this.audio.init();
     this.audio.triggerSwitchClick();
+    if (this.ambulanceRescue.isActive()) {
+      this.setNotice('Aktivitas proyek dihentikan sementara selama evakuasi korban!', 4.0);
+      this.emitTelemetry();
+      return this.vehicleControlMode;
+    }
 
     if (this.vehicleControlMode === 'excavator') {
       const truckTarget = this.getTruckTargetM3();
@@ -1337,6 +1413,11 @@ export class SimulatorEngine {
 
   public rescueTippedExcavator(): boolean {
     if (!this.isTippedOver) return false;
+    if (this.ambulanceRescue.isActive()) {
+      this.setNotice('Tunggu proses evakuasi ambulans selesai terlebih dahulu!');
+      this.emitTelemetry();
+      return false;
+    }
     this.audio.init();
     this.audio.triggerSwitchClick();
 
@@ -1403,6 +1484,20 @@ export class SimulatorEngine {
   }
 
   public resetTerrainAndProgress(): void {
+    this.ambulanceRescue.stopAndHide();
+    this.ambulanceStatus = {
+      active: false,
+      phase: 'idle',
+      phaseLabel: '',
+      remainingSec: 0,
+      victimLoadedOnStretcher: false,
+      ambulanceX: 0,
+      ambulanceZ: 0,
+      victimX: 0,
+      victimZ: 0,
+      distanceToExcavator: 999,
+    };
+    this.audio.updateAmbulanceSiren(false, 999);
     this.terrain.resetTerrain();
     this.trackMarks.reset();
     this.dustSystem.reset();
@@ -1410,6 +1505,8 @@ export class SimulatorEngine {
     this.environment.timberLogging.resetAll(this.terrain);
     this.environment.palmPlantation.resetAll();
     this.environment.resetAllWorkers(this.terrain);
+    this.environment.resetAllVehiclesAndProps(this.terrain);
+    this.bodyImpactSeverity = 0;
     this.isTippedOver = false;
     this.rollAnimAngle = 0;
     this.collisionDamageCooldown = 0;
@@ -1484,16 +1581,7 @@ export class SimulatorEngine {
     this.frameId = window.setTimeout(poll, 5);
   }
 
-  private tick = (): void => {
-    if (this.disposed) return;
-
-    const now = performance.now();
-    const dt = Math.min((now - this.lastTimeMs) / 1000, 0.05);
-    this.lastTimeMs = now;
-
-    this.stepPhysics(dt, now / 1000);
-    this.stepDumpTruck(dt, now / 1000);
-
+  private refreshFleetBlockers(): void {
     setObb2D(_excChassisObb, this.excX, this.excZ, this.excYaw, 1.66, -2.35, 2.35);
     setObb2D(
       _excTurretObb,
@@ -1505,34 +1593,103 @@ export class SimulatorEngine {
       1.58,
     );
     setObb2D(_truckObb, this.truckX, this.truckZ, this.truckYaw, 1.58, -4.12, 4.40);
+    _fleetBlockers.staticBuildings = this.environment.getStaticBuildingColliders();
+    _fleetBlockers.boulders = this.environment.boulderObstacles;
+    _fleetBlockers.palms = this.environment.getStandingPalmObstacles();
+    _fleetBlockers.trees = this.environment.getPlayableTreeObstacles();
+    _fleetBlockers.drums = this.environment.getFuelDrumCenters();
+  }
+
+  private tick = (): void => {
+    if (this.disposed) return;
+
+    const now = performance.now();
+    const dt = Math.min((now - this.lastTimeMs) / 1000, 0.05);
+    this.lastTimeMs = now;
+
+    const nowSec = now / 1000;
+    const emergencyWasActive = this.ambulanceRescue.isActive();
+
+    this.refreshFleetBlockers();
+    this.stepPhysics(dt, nowSec);
+    this.stepDumpTruck(dt, nowSec);
+
+    this.refreshFleetBlockers();
     this.populateArmWorldPoints();
-    const blockers: FleetBlockerContext = {
-      excChassisObb: _excChassisObb,
-      excTurretObb: _excTurretObb,
-      truckObb: _truckObb,
-      officeObb: _officeObb,
-      armPoints: _armPoints,
-    };
-    this.environment.updateFleet(dt, now / 1000, this.terrain, blockers);
-    const workerHits = this.environment.updateWorkers(dt, now / 1000, this.terrain, {
-      excX: this.excX,
-      excZ: this.excZ,
-      excSpeed: this.lastExcMoveSpeed,
-      truckX: this.truckX,
-      truckZ: this.truckZ,
-      armPoints: _armPoints,
-      armSpeed: this.lastArmStrikeSpeed,
-      fleetColliders: this.environment.getFleetColliders(),
-    });
+    if (!emergencyWasActive) {
+      this.environment.updateFleet(dt, nowSec, this.terrain, _fleetBlockers);
+    }
+
+    this.zoneStakeTimer += dt;
+    if (this.zoneStakeTimer >= 0.35) {
+      this.zoneStakeTimer = 0;
+      this.environment.updateMissionZoneProgress(
+        this.terrain.evaluateTrenchProgress(),
+        this.terrain.evaluateGradingProgress(),
+        this.terrain.evaluateBasinProgress(),
+        this.terrain.evaluateEmbankmentProgress(),
+      );
+    }
+
+    const ambObs = this.getAmbulanceObstacleContext();
+    const ambStep = this.ambulanceRescue.update(dt, nowSec, this.excX, this.excZ, this.terrain, ambObs);
+    this.ambulanceStatus = ambStep.status;
+    this.audio.updateAmbulanceSiren(this.ambulanceStatus.active, this.ambulanceStatus.distanceToExcavator);
+
+    const workerHits = this.environment.updateWorkers(
+      dt,
+      nowSec,
+      this.terrain,
+      {
+        excX: this.excX,
+        excZ: this.excZ,
+        excSpeed: emergencyWasActive ? 0 : this.lastExcMoveSpeed,
+        truckX: this.truckX,
+        truckZ: this.truckZ,
+        armPoints: _armPoints,
+        armSpeed: emergencyWasActive ? 0 : this.lastArmStrikeSpeed,
+        fleetColliders: this.environment.getFleetColliders(),
+      },
+      {
+        active: this.ambulanceStatus.active,
+        ambulanceX: this.ambulanceStatus.ambulanceX,
+        ambulanceZ: this.ambulanceStatus.ambulanceZ,
+        victimX: this.ambulanceStatus.victimX,
+        victimZ: this.ambulanceStatus.victimZ,
+        victimLoadedOnStretcher: this.ambulanceStatus.victimLoadedOnStretcher,
+      },
+    );
+
+    if (ambStep.completedJustNow) {
+      this.environment.workers.finishEvacuation(this.terrain);
+      this.cameraTransitionAlpha = 1;
+      this.setNotice(
+        'Evakuasi korban ke RS Islam Rumah Sehat selesai. Aktivitas proyek dilanjutkan!',
+        6.0,
+      );
+      this.emitTelemetry();
+    }
+
     if (workerHits > 0) {
       const fine = workerHits * WORKER_FINE_RP;
       this.moneyRp = Math.max(0, this.moneyRp - fine);
       this.audio.triggerImpactSound(0.95, 'worker');
+      if (!this.ambulanceRescue.isActive()) {
+        const victim = this.environment.workers.getDownedVictimSnapshot();
+        if (victim) {
+          this.ambulanceRescue.startEvacuation(victim, this.terrain, ambObs);
+          this.ambulanceStatus.active = true;
+          this.ambulanceStatus.remainingSec = 60;
+          this.ambulanceStatus.phase = 'arriving';
+          this.ambulanceStatus.phaseLabel = 'Ambulans RS Islam melaju di Jalan Raya menuju lokasi proyek';
+        }
+      }
       this.setNotice(
-        `BAHAYA! Pekerja tertabrak ekskavator! Denda keselamatan ${formatRupiah(fine)}.`,
-        7.0,
+        `DARURAT KECELAKAAN KERJA! Pekerja tertabrak (Denda ${formatRupiah(fine)}) — Aktivitas proyek dihentikan 1 menit untuk evakuasi Ambulans RS Islam Rumah Sehat!`,
+        9.0,
       );
       this.saveCareerState();
+      this.emitTelemetry();
     }
     this.skyUniforms.uTime.value = now / 1000;
     this.excavator.updateBeacon(this.engineState === 'running' ? now / 1000 : 0);
@@ -1588,6 +1745,41 @@ export class SimulatorEngine {
       }
     }
 
+    this.excavator.setDamageVisuals(
+      this.engineWearPct,
+      this.hydraulicWearPct,
+      this.teethWearPct,
+      this.bodyImpactSeverity,
+    );
+
+    // During 1-minute emergency ambulance evacuation, pause all excavator controls & machinery
+    if (this.ambulanceRescue.isActive()) {
+      this.lastExcMoveSpeed = 0;
+      this.lastArmStrikeSpeed = 0;
+      this.valveSwing = THREE.MathUtils.damp(this.valveSwing, 0, 10, dt);
+      this.valveStick = THREE.MathUtils.damp(this.valveStick, 0, 10, dt);
+      this.valveBoom = THREE.MathUtils.damp(this.valveBoom, 0, 10, dt);
+      this.valveBucket = THREE.MathUtils.damp(this.valveBucket, 0, 10, dt);
+      this.valveDrive = THREE.MathUtils.damp(this.valveDrive, 0, 10, dt);
+      this.valveSteer = THREE.MathUtils.damp(this.valveSteer, 0, 10, dt);
+      this.excavator.updateInteriorJoysticks(0, 0, 0, 0, 0, 0);
+      this.terrain.updateParticles(dt, () => false, () => {});
+      this.dustSystem.update(dt, (x, z) => this.terrain.getHeightAt(x, z));
+      this.excavator.grappleGrabAnchor.getWorldPosition(_grapplePos);
+      this.refreshFleetBlockers();
+      this.environment.timberLogging.update(
+        dt,
+        elapsedSec,
+        this.terrain,
+        _grapplePos,
+        this.excYaw + this.excavator.swingAngle,
+        _fleetBlockers,
+        this.handleWoodImpact,
+      );
+      this.audio.update(dt, 0, 0, 0, false, 0, this.engineState === 'running' ? 'running' : 'off');
+      return;
+    }
+
     // If tipped over, lock excavator movement & hydraulics until crane rescue is paid
     if (this.isTippedOver) {
       this.lastExcMoveSpeed = 0;
@@ -1599,7 +1791,7 @@ export class SimulatorEngine {
       this.valveDrive = 0;
       this.valveSteer = 0;
       this.rollAnimAngle = THREE.MathUtils.damp(this.rollAnimAngle, this.tipSide * 1.38, 6.2, dt);
-      const groundAtCenter = this.terrain.getHeightAt(this.excX, this.excZ);
+      const groundAtCenter = this.terrain.getDriveableSurfaceY(this.excX, this.excZ);
       this.excY = THREE.MathUtils.damp(this.excY, groundAtCenter - 0.14, 10, dt);
       this.excavator.root.position.set(this.excX, this.excY, this.excZ);
       this.excavator.root.rotation.y = this.excYaw;
@@ -1611,12 +1803,15 @@ export class SimulatorEngine {
       this.terrain.updateParticles(dt, () => false, () => {});
       this.dustSystem.update(dt, (x, z) => this.terrain.getHeightAt(x, z));
       this.excavator.grappleGrabAnchor.getWorldPosition(_grapplePos);
+      this.refreshFleetBlockers();
       this.environment.timberLogging.update(
         dt,
         elapsedSec,
         this.terrain,
         _grapplePos,
         this.excYaw + this.excavator.swingAngle,
+        _fleetBlockers,
+        this.handleWoodImpact,
       );
       this.audio.update(dt, 0, 0, 0, false, 0, 'off');
       return;
@@ -1756,21 +1951,28 @@ export class SimulatorEngine {
     const prevZ = this.excZ;
     const prevYaw = this.excYaw;
     const wasArmEnvBlocked = this.findArmObstacleCollision() !== null;
+    const excOnBridge = isOnHighwayBridge(this.excX, this.excZ);
+    const excInRiver =
+      !excOnBridge &&
+      isOnRiverCorridor(this.excX, this.excZ, -0.15) &&
+      this.excY < getRiverSurfaceY(this.excX) - 0.12;
+    const wadingDrag = excInRiver ? 0.68 : 1.0;
+
     const turnSpeed = 0.85 * speedMult * trackTraction;
-    const driveSpeed = 4.6 * speedMult * trackTraction;
+    const driveSpeed = 4.6 * speedMult * trackTraction * wadingDrag;
 
     this.excYaw += this.valveSteer * turnSpeed * dt;
     const fwdStep = this.valveDrive * driveSpeed * dt;
     let candX = THREE.MathUtils.clamp(this.excX + Math.sin(this.excYaw) * fwdStep, -114, 114);
     let candZ = THREE.MathUtils.clamp(this.excZ + Math.cos(this.excYaw) * fwdStep, -114, 114);
 
-    // Block climbing sheer cliff faces or ultra-steep hills (>36 deg uphill)
-    if (Math.abs(fwdStep) > 0.002) {
+    // Block climbing sheer cliff faces or ultra-steep hills (>36 deg uphill) except across bridge decks
+    if (Math.abs(fwdStep) > 0.002 && !isOnHighwayBridge(candX, candZ) && !excOnBridge) {
       const moveDir = Math.sign(fwdStep);
       const lookX = THREE.MathUtils.clamp(candX + Math.sin(this.excYaw) * moveDir * 1.45, -114, 114);
       const lookZ = THREE.MathUtils.clamp(candZ + Math.cos(this.excYaw) * moveDir * 1.45, -114, 114);
-      const hCurr = this.terrain.getHeightAt(prevX, prevZ);
-      const hLook = this.terrain.getHeightAt(lookX, lookZ);
+      const hCurr = this.terrain.getDriveableSurfaceY(prevX, prevZ);
+      const hLook = this.terrain.getDriveableSurfaceY(lookX, lookZ);
       const riseRun = (hLook - hCurr) / Math.max(0.4, Math.hypot(lookX - prevX, lookZ - prevZ));
       if (riseRun > 0.72) {
         candX = prevX;
@@ -1830,7 +2032,33 @@ export class SimulatorEngine {
     this.excavator.scrollTracks(leftTrackMove, rightTrackMove);
     this.trackMarks.recordStep(this.excX, this.excZ, this.excYaw, this.terrain);
 
-    // Tracked chassis terrain conformance (sample 4 track corners)
+    // River wading track splash spray when crossing the shallow alluvial stream
+    if (excInRiver && actualDriveSpeed > 0.35) {
+      this.riverSplashAccum += dt * (10 + actualDriveSpeed * 8);
+      const waterY = getRiverSurfaceY(this.excX) + 0.05;
+      while (this.riverSplashAccum >= 1) {
+        this.riverSplashAccum -= 1;
+        const side = Math.random() < 0.5 ? -1.3 : 1.3;
+        const sx = this.excX + Math.cos(this.excYaw) * side + (Math.random() - 0.5) * 1.3;
+        const sz = this.excZ - Math.sin(this.excYaw) * side + (Math.random() - 0.5) * 1.3;
+        this.dustSystem.emitWaterSplash(
+          sx,
+          waterY,
+          sz,
+          (Math.random() - 0.5) * 1.6,
+          0.95 + Math.random() * 0.9,
+          (Math.random() - 0.5) * 1.6,
+          0.26,
+          0.65,
+          0.55,
+          0.38,
+        );
+      }
+    } else {
+      this.riverSplashAccum = 0;
+    }
+
+    // Tracked chassis terrain conformance (sample 4 track corners on ground or highway bridge deck)
     const sinY = Math.sin(this.excYaw);
     const cosY = Math.cos(this.excYaw);
     _forwardVec.set(sinY, 0, cosY);
@@ -1843,11 +2071,11 @@ export class SimulatorEngine {
     _vBL.set(this.excX, 0, this.excZ).addScaledVector(_forwardVec, -hl).addScaledVector(_rightVec, hw);
     _vBR.set(this.excX, 0, this.excZ).addScaledVector(_forwardVec, -hl).addScaledVector(_rightVec, -hw);
 
-    const hFL = this.terrain.getHeightAt(_vFL.x, _vFL.z);
-    const hFR = this.terrain.getHeightAt(_vFR.x, _vFR.z);
-    const hBL = this.terrain.getHeightAt(_vBL.x, _vBL.z);
-    const hBR = this.terrain.getHeightAt(_vBR.x, _vBR.z);
-    const hCenter = this.terrain.getHeightAt(this.excX, this.excZ);
+    const hFL = this.terrain.getDriveableSurfaceY(_vFL.x, _vFL.z);
+    const hFR = this.terrain.getDriveableSurfaceY(_vFR.x, _vFR.z);
+    const hBL = this.terrain.getDriveableSurfaceY(_vBL.x, _vBL.z);
+    const hBR = this.terrain.getDriveableSurfaceY(_vBR.x, _vBR.z);
+    const hCenter = this.terrain.getDriveableSurfaceY(this.excX, this.excZ);
 
     const avgY = Math.max(hCenter, (hFL + hFR + hBL + hBR) * 0.25);
     const targetPitch = Math.atan2((hBL + hBR) * 0.5 - (hFL + hFR) * 0.5, hl * 2);
@@ -2090,6 +2318,48 @@ export class SimulatorEngine {
         this.setNotice('Batang sawit terpotong menjadi log & pelepah! Cincang lagi untuk menghancurkan.');
       } else if (palmRes.mulchedNow > 0) {
         this.setNotice('Batang sawit selesai dicincang halus menjadi mulsa lahan!');
+      }
+    }
+
+    // Destructible road barriers & fallable small trees
+    this.environment.destructibleProps.resolveBodyAndArmImpacts(
+      this.excX,
+      this.excZ,
+      this.lastExcMoveSpeed,
+      _armPoints,
+      armSpeedEstimate,
+      this.truckX,
+      this.truckZ,
+      Math.abs(this.truckSpeed),
+      this.terrain,
+      this.destructibleHitResult,
+    );
+    if (this.destructibleHitResult.hitKind) {
+      this.audio.triggerImpactSound(0.88, this.destructibleHitResult.soundKind);
+      if (this.destructibleHitResult.impactPos) {
+        this.dustSystem.emitBurst(
+          this.destructibleHitResult.impactPos.x,
+          this.destructibleHitResult.impactPos.y + 0.3,
+          this.destructibleHitResult.impactPos.z,
+          10,
+          0.65,
+          0.15,
+          0.55,
+          0.2,
+          1.45,
+          1.1,
+          0.3,
+          0.35,
+        );
+      }
+      this.bodyImpactSeverity = Math.min(1, this.bodyImpactSeverity + 0.14);
+      if (this.destructibleHitResult.brokenBarrierNow) {
+        this.engineWearPct = Math.max(5, this.engineWearPct - 1.2);
+        this.recentDamagedParts = ['engine'];
+        this.recentDamageTimer = 6.0;
+        this.setNotice('Pembatas jalan rusak & patah tertabrak alat berat!', 5.0);
+      } else if (this.destructibleHitResult.felledTreeNow) {
+        this.setNotice('Pohon kecil tumbang tertabrak alat berat!', 4.5);
       }
     }
 
@@ -2437,15 +2707,18 @@ export class SimulatorEngine {
     this.grappleAnimRatio = THREE.MathUtils.damp(this.grappleAnimRatio, this.grappleClosed ? 1 : 0, 12, dt);
     this.excavator.setGrappleCloseRatio(this.grappleAnimRatio, this.environment.timberLogging.isHoldingLog());
     this.excavator.grappleGrabAnchor.getWorldPosition(_grapplePos);
+    this.refreshFleetBlockers();
     this.environment.timberLogging.update(
       dt,
       elapsedSec,
       this.terrain,
       _grapplePos,
       this.excYaw + this.excavator.swingAngle,
+      _fleetBlockers,
+      this.handleWoodImpact,
     );
 
-    // Step falling particles, deposit directly into Dump Truck bed mound & kick up landing dust
+    // Step falling particles, deposit directly into Dump Truck bed mound & Trommel Gold Wash
     const truckTargetM3 = this.getTruckTargetM3();
     this.terrain.updateParticles(
       dt,
@@ -2461,6 +2734,24 @@ export class SimulatorEngine {
           return true;
         }
         if (this.environment.isInsideGoldTrommel(pos)) {
+          this.environment.triggerGoldTrommelWash();
+          if (vol > 0) {
+            this.goldOreMinedM3 += vol * 0.40;
+          }
+          for (let s = 0; s < 4; s++) {
+            this.dustSystem.emitWaterSplash(
+              pos.x + (Math.random() - 0.5) * 0.65,
+              pos.y + 0.14,
+              pos.z + (Math.random() - 0.5) * 0.65,
+              (Math.random() - 0.5) * 1.6,
+              0.75 + Math.random() * 0.85,
+              (Math.random() - 0.5) * 1.6,
+              0.24,
+              0.68,
+              0.52,
+              0.42,
+            );
+          }
           this.dustSystem.emitBurst(pos.x, pos.y + 0.1, pos.z, 3, 0.35, 0, 0.3, 0, 0.85, 0.85, 0.18, 0.2);
           return true;
         }
@@ -2570,6 +2861,55 @@ export class SimulatorEngine {
       this.exhaustSmokeAccum = 0;
     }
 
+    // Engine compartment overheat smoke & hydraulic oil leak drips when excavator components are damaged
+    if (this.engineState === 'running' && this.engineWearPct < 78) {
+      const severity = THREE.MathUtils.clamp((78 - this.engineWearPct) / 60, 0.15, 1.0);
+      this.overheatSmokeAccum += dt * (4 + severity * 14);
+      this.excavator.engineSmokeAnchor.getWorldPosition(_smokePos);
+      while (this.overheatSmokeAccum >= 1) {
+        this.overheatSmokeAccum -= 1;
+        this.dustSystem.emitSmokePuff(
+          _smokePos.x + (Math.random() - 0.5) * 0.32,
+          _smokePos.y + 0.05,
+          _smokePos.z + (Math.random() - 0.5) * 0.32,
+          (Math.random() - 0.5) * 0.35,
+          0.75 + severity * 0.75 + Math.random() * 0.35,
+          (Math.random() - 0.5) * 0.35,
+          0.22 + severity * 0.14,
+          0.9 + Math.random() * 0.4,
+          1.25 + severity * 0.45,
+          0.32 + severity * 0.38,
+          0.75 + severity * 0.25,
+        );
+      }
+    } else {
+      this.overheatSmokeAccum = 0;
+    }
+
+    if (this.hydraulicWearPct < 75 && this.engineState === 'running') {
+      const leakSev = THREE.MathUtils.clamp((75 - this.hydraulicWearPct) / 55, 0.1, 1);
+      this.hydraulicLeakAccum += dt * (2 + leakSev * 6);
+      this.excavator.hydraulicLeakAnchor.getWorldPosition(_leakPos);
+      while (this.hydraulicLeakAccum >= 1) {
+        this.hydraulicLeakAccum -= 1;
+        this.dustSystem.emitPuff(
+          _leakPos.x + (Math.random() - 0.5) * 0.18,
+          _leakPos.y,
+          _leakPos.z + (Math.random() - 0.5) * 0.18,
+          (Math.random() - 0.5) * 0.22,
+          -0.45 - Math.random() * 0.35,
+          (Math.random() - 0.5) * 0.22,
+          0.09,
+          0.22,
+          0.55,
+          0.42,
+          0.85,
+        );
+      }
+    } else {
+      this.hydraulicLeakAccum = 0;
+    }
+
     this.digSoundIntensity = THREE.MathUtils.damp(this.digSoundIntensity, activeDig, 12, dt);
     if (this.vehicleControlMode === 'excavator') {
       this.audio.update(
@@ -2607,6 +2947,15 @@ export class SimulatorEngine {
     let isBraking = false;
     const truckTargetM3 = this.getTruckTargetM3();
     const truckMaxSpeed = this.getTruckMaxSpeed();
+
+    if (this.ambulanceRescue.isActive()) {
+      targetSpeed = 0;
+      targetSteer = 0;
+      isBraking = true;
+      this.truckSpeed = THREE.MathUtils.damp(this.truckSpeed, 0, 10, dt);
+      this.environment.dumpTruck.updateVisuals(dt, this.truckSpeed, this.truckSteer, this.truckBedTilt, true, elapsedSec);
+      return;
+    }
 
     if (this.vehicleControlMode === 'truck') {
       this.truckHaulState = 'manual';
@@ -2759,10 +3108,53 @@ export class SimulatorEngine {
           }
         }
       }
+      if (!autoBlocked) {
+        const buildings = this.environment.getStaticBuildingColliders();
+        for (let i = 0; i < buildings.length; i++) {
+          const b = buildings[i];
+          if (b.maxY < 0.4) continue;
+          setObb2D(_vehObb, b.x, b.z, b.yaw, b.halfW, b.minL, b.maxL);
+          if (solveObbOverlap2D(_truckProbeObb, _vehObb, _mtv)) {
+            autoBlocked = true;
+            break;
+          }
+        }
+      }
+      if (!autoBlocked) {
+        const boulders = this.environment.boulderObstacles;
+        for (let i = 0; i < boulders.length; i++) {
+          const bo = boulders[i];
+          setObb2D(_vehObb, bo.x, bo.z, 0, bo.radius * 0.88, -bo.radius * 0.88, bo.radius * 0.88);
+          if (solveObbOverlap2D(_truckProbeObb, _vehObb, _mtv)) {
+            autoBlocked = true;
+            break;
+          }
+        }
+      }
+      if (!autoBlocked) {
+        const trees = this.environment.getPlayableTreeObstacles();
+        for (let i = 0; i < trees.length; i++) {
+          const tr = trees[i];
+          setObb2D(_vehObb, tr.x, tr.z, 0, tr.radius, -tr.radius, tr.radius);
+          if (solveObbOverlap2D(_truckProbeObb, _vehObb, _mtv)) {
+            autoBlocked = true;
+            break;
+          }
+        }
+      }
       if (autoBlocked) {
         targetSpeed = 0;
         isBraking = true;
       }
+    }
+
+    const truckOnBridge = isOnHighwayBridge(this.truckX, this.truckZ);
+    const truckInRiver =
+      !truckOnBridge &&
+      isOnRiverCorridor(this.truckX, this.truckZ, -0.1) &&
+      this.truckY < getRiverSurfaceY(this.truckX) - 0.12;
+    if (truckInRiver) {
+      targetSpeed *= 0.72;
     }
 
     // Smooth acceleration, steering, and hydraulic bed tilt
@@ -2770,7 +3162,7 @@ export class SimulatorEngine {
     this.truckSteer = THREE.MathUtils.damp(this.truckSteer, targetSteer, 8.5, dt);
     this.truckBedTilt = THREE.MathUtils.damp(this.truckBedTilt, targetBedTilt, 3.2, dt);
 
-    // Bicycle-model steering locomotion + solid OBB & arm collision against Excavator, Site Office & Fleet
+    // Bicycle-model steering locomotion + solid OBB & obstacle collision against Excavator, Site Office, Fleet & Map Props
     const prevTruckYaw = this.truckYaw;
     const prevTruckSpeed = Math.abs(this.truckSpeed);
     const wasArmHitTruck = this.hasArmHitDumpTruck();
@@ -2779,13 +3171,28 @@ export class SimulatorEngine {
     if (Math.abs(this.truckSpeed) > 0.015) {
       const turnRate = (this.truckSpeed / 4.6) * Math.tan(this.truckSteer);
       this.truckYaw += turnRate * dt;
-      this.truckX += Math.sin(this.truckYaw) * this.truckSpeed * dt;
-      this.truckZ += Math.cos(this.truckYaw) * this.truckSpeed * dt;
+      let candTruckX = THREE.MathUtils.clamp(this.truckX + Math.sin(this.truckYaw) * this.truckSpeed * dt, -112, 112);
+      let candTruckZ = THREE.MathUtils.clamp(this.truckZ + Math.cos(this.truckYaw) * this.truckSpeed * dt, -112, 112);
 
-      this.truckX = THREE.MathUtils.clamp(this.truckX, -112, 112);
-      this.truckZ = THREE.MathUtils.clamp(this.truckZ, -112, 112);
+      // Block truck from driving up sheer cliff embankments (except bridge decks)
+      if (!truckOnBridge && !isOnHighwayBridge(candTruckX, candTruckZ)) {
+        const lookDir = Math.sign(this.truckSpeed);
+        const lookX = THREE.MathUtils.clamp(candTruckX + Math.sin(this.truckYaw) * lookDir * 2.2, -112, 112);
+        const lookZ = THREE.MathUtils.clamp(candTruckZ + Math.cos(this.truckYaw) * lookDir * 2.2, -112, 112);
+        const hCurr = this.terrain.getDriveableSurfaceY(prevX, prevZ);
+        const hLook = this.terrain.getDriveableSurfaceY(lookX, lookZ);
+        const riseRun = (hLook - hCurr) / Math.max(0.5, Math.hypot(lookX - prevX, lookZ - prevZ));
+        if (riseRun > 0.72) {
+          candTruckX = prevX;
+          candTruckZ = prevZ;
+          this.truckSpeed = 0;
+          truckHitKind = 'boulder';
+        }
+      }
 
-      // Exact multi-pass OBB SAT collision against Excavator Undercarriage, Turret, Site Office & Fleet Vehicles
+      this.truckX = candTruckX;
+      this.truckZ = candTruckZ;
+
       setObb2D(_excChassisObb, this.excX, this.excZ, this.excYaw, 1.66, -2.35, 2.35);
       setObb2D(
         _excTurretObb,
@@ -2797,8 +3204,26 @@ export class SimulatorEngine {
         1.58,
       );
       const fleetColliders = this.environment.getFleetColliders();
-      const travelX = Math.sin(this.truckYaw) * Math.sign(this.truckSpeed);
-      const travelZ = Math.cos(this.truckYaw) * Math.sign(this.truckSpeed);
+      const highwayTrucks = this.environment.getHighwayTruckColliders();
+      const buildings = this.environment.getStaticBuildingColliders();
+      const boulders = this.environment.boulderObstacles;
+      const palms = this.environment.getStandingPalmObstacles();
+      const fallenPalms = this.environment.palmPlantation.getFallenTrunkObstacles();
+      const trees = this.environment.getPlayableTreeObstacles();
+      const drums = this.environment.getFuelDrumCenters();
+      const poles = this.environment.getStaticPoleObstacles();
+      const travelX = Math.sin(this.truckYaw) * Math.sign(this.truckSpeed || 1);
+      const travelZ = Math.cos(this.truckYaw) * Math.sign(this.truckSpeed || 1);
+
+      const solveTruckVsVeh = (kind: ObstacleHitKind): void => {
+        setObb2D(_truckObb, this.truckX, this.truckZ, this.truckYaw, 1.58, -4.12, 4.40);
+        if (solveObbOverlap2D(_truckObb, _vehObb, _mtv)) {
+          this.truckX += _mtv.x;
+          this.truckZ += _mtv.z;
+          this.truckSpeed = _mtv.x * travelX + _mtv.z * travelZ < -0.001 ? 0 : this.truckSpeed * 0.65;
+          truckHitKind = truckHitKind ?? kind;
+        }
+      };
 
       for (let pass = 0; pass < 3; pass++) {
         setObb2D(_truckObb, this.truckX, this.truckZ, this.truckYaw, 1.58, -4.12, 4.40);
@@ -2825,18 +3250,58 @@ export class SimulatorEngine {
         for (let i = 0; i < fleetColliders.length; i++) {
           const fc = fleetColliders[i];
           setObb2D(_vehObb, fc.x, fc.z, fc.yaw, fc.halfW, fc.minL, fc.maxL);
-          setObb2D(_truckObb, this.truckX, this.truckZ, this.truckYaw, 1.58, -4.12, 4.40);
-          if (solveObbOverlap2D(_truckObb, _vehObb, _mtv)) {
-            this.truckX += _mtv.x;
-            this.truckZ += _mtv.z;
-            this.truckSpeed = _mtv.x * travelX + _mtv.z * travelZ < -0.001 ? 0 : this.truckSpeed * 0.65;
-            truckHitKind = 'vehicle';
-          }
+          solveTruckVsVeh('vehicle');
+        }
+        for (let i = 0; i < highwayTrucks.length; i++) {
+          const ht = highwayTrucks[i];
+          setObb2D(_vehObb, ht.x, ht.z, ht.yaw, ht.halfW, ht.minL, ht.maxL);
+          solveTruckVsVeh('vehicle');
+        }
+        for (let i = 0; i < buildings.length; i++) {
+          const b = buildings[i];
+          if (b.maxY < 0.4) continue;
+          setObb2D(_vehObb, b.x, b.z, b.yaw, b.halfW, b.minL, b.maxL);
+          solveTruckVsVeh('building');
+        }
+        for (let i = 0; i < boulders.length; i++) {
+          const bo = boulders[i];
+          const r = bo.radius * 0.88;
+          setObb2D(_vehObb, bo.x, bo.z, 0, r, -r, r);
+          solveTruckVsVeh('boulder');
+        }
+        for (let i = 0; i < palms.length; i++) {
+          const p = palms[i];
+          const r = p.radius * 0.92;
+          setObb2D(_vehObb, p.x, p.z, 0, r, -r, r);
+          solveTruckVsVeh('palm');
+        }
+        for (let i = 0; i < fallenPalms.length; i++) {
+          const fp = fallenPalms[i];
+          const r = fp.radius * 0.88;
+          setObb2D(_vehObb, fp.x, fp.z, 0, r, -r, r);
+          solveTruckVsVeh('palm');
+        }
+        for (let i = 0; i < trees.length; i++) {
+          const tr = trees[i];
+          const r = tr.radius * 0.92;
+          setObb2D(_vehObb, tr.x, tr.z, 0, r, -r, r);
+          solveTruckVsVeh('palm');
+        }
+        for (let i = 0; i < drums.length; i++) {
+          const d = drums[i];
+          setObb2D(_vehObb, d.x, d.z, 0, 0.44, -0.44, 0.44);
+          solveTruckVsVeh('drum');
+        }
+        for (let i = 0; i < poles.length; i++) {
+          const sp = poles[i];
+          const r = sp.radius * 0.92;
+          setObb2D(_vehObb, sp.x, sp.z, 0, r, -r, r);
+          solveTruckVsVeh('building');
         }
       }
 
-      // Hard anti-tunneling safety check: revert if wedged and still intersecting any solid vehicle/office
-      setObb2D(_truckObb, this.truckX, this.truckZ, this.truckYaw, 1.58, -4.12, 4.40);
+      // Hard anti-tunneling safety check: revert if wedged and still intersecting any solid obstacle
+      setObb2D(_truckObb, this.truckX, this.truckZ, this.truckYaw, 1.50, -4.04, 4.32);
       let stillOverlapped =
         solveObbOverlap2D(_truckObb, _excChassisObb, _mtv) ||
         solveObbOverlap2D(_truckObb, _excTurretObb, _mtv) ||
@@ -2851,6 +3316,49 @@ export class SimulatorEngine {
           }
         }
       }
+      if (!stillOverlapped) {
+        for (let i = 0; i < highwayTrucks.length; i++) {
+          const ht = highwayTrucks[i];
+          setObb2D(_vehObb, ht.x, ht.z, ht.yaw, ht.halfW, ht.minL, ht.maxL);
+          if (solveObbOverlap2D(_truckObb, _vehObb, _mtv)) {
+            stillOverlapped = true;
+            break;
+          }
+        }
+      }
+      if (!stillOverlapped) {
+        for (let i = 0; i < buildings.length; i++) {
+          const b = buildings[i];
+          if (b.maxY < 0.4) continue;
+          setObb2D(_vehObb, b.x, b.z, b.yaw, b.halfW, b.minL, b.maxL);
+          if (solveObbOverlap2D(_truckObb, _vehObb, _mtv)) {
+            stillOverlapped = true;
+            break;
+          }
+        }
+      }
+      if (!stillOverlapped) {
+        for (let i = 0; i < boulders.length; i++) {
+          const bo = boulders[i];
+          const r = bo.radius * 0.84;
+          setObb2D(_vehObb, bo.x, bo.z, 0, r, -r, r);
+          if (solveObbOverlap2D(_truckObb, _vehObb, _mtv)) {
+            stillOverlapped = true;
+            break;
+          }
+        }
+      }
+      if (!stillOverlapped) {
+        for (let i = 0; i < trees.length; i++) {
+          const tr = trees[i];
+          const r = tr.radius * 0.86;
+          setObb2D(_vehObb, tr.x, tr.z, 0, r, -r, r);
+          if (solveObbOverlap2D(_truckObb, _vehObb, _mtv)) {
+            stillOverlapped = true;
+            break;
+          }
+        }
+      }
       if (stillOverlapped) {
         this.truckX = prevX;
         this.truckZ = prevZ;
@@ -2859,18 +3367,18 @@ export class SimulatorEngine {
       }
     }
 
-    // Terrain conformance (4 corner wheel sampling)
+    // Terrain conformance (4 corner wheel sampling, bridge-deck aware)
     const sinY = Math.sin(this.truckYaw);
     const cosY = Math.cos(this.truckYaw);
     _truckFwd.set(sinY, 0, cosY);
     _truckRight.set(cosY, 0, -sinY);
     const hl = 2.6;
     const hw = 1.2;
-    const hF = this.terrain.getHeightAt(this.truckX + _truckFwd.x * hl, this.truckZ + _truckFwd.z * hl);
-    const hB = this.terrain.getHeightAt(this.truckX - _truckFwd.x * hl, this.truckZ - _truckFwd.z * hl);
-    const hL = this.terrain.getHeightAt(this.truckX + _truckRight.x * hw, this.truckZ + _truckRight.z * hw);
-    const hR = this.terrain.getHeightAt(this.truckX - _truckRight.x * hw, this.truckZ - _truckRight.z * hw);
-    const hC = this.terrain.getHeightAt(this.truckX, this.truckZ);
+    const hF = this.terrain.getDriveableSurfaceY(this.truckX + _truckFwd.x * hl, this.truckZ + _truckFwd.z * hl);
+    const hB = this.terrain.getDriveableSurfaceY(this.truckX - _truckFwd.x * hl, this.truckZ - _truckFwd.z * hl);
+    const hL = this.terrain.getDriveableSurfaceY(this.truckX + _truckRight.x * hw, this.truckZ + _truckRight.z * hw);
+    const hR = this.terrain.getDriveableSurfaceY(this.truckX - _truckRight.x * hw, this.truckZ - _truckRight.z * hw);
+    const hC = this.terrain.getDriveableSurfaceY(this.truckX, this.truckZ);
 
     const targetY = Math.max(hC, (hF + hB + hL + hR) * 0.25);
     this.truckY = THREE.MathUtils.damp(this.truckY, targetY, 12, dt);
@@ -2902,6 +3410,14 @@ export class SimulatorEngine {
     }
 
     if (truckHitKind && prevTruckSpeed >= 0.32) {
+      if (truckHitKind === 'vehicle') {
+        const hitSev = THREE.MathUtils.clamp(prevTruckSpeed * 0.36, 0.55, 1.35);
+        this.environment.applyDamageToHitVehicle(
+          _colPos.set(this.truckX, this.truckY + 1.1, this.truckZ),
+          3.6,
+          hitSev,
+        );
+      }
       if (this.vehicleControlMode === 'truck') {
         this.applyCollisionDamage(truckHitKind, prevTruckSpeed * 0.72, this.truckX, this.truckY + 1.1, this.truckZ);
       } else if (this.collisionSoundCooldown <= 0) {
@@ -2958,15 +3474,38 @@ export class SimulatorEngine {
       }
     }
 
-    // Tire dust puffs when truck drives swiftly over dirt haul roads
-    if (Math.abs(this.truckSpeed) > 1.8) {
+    // Tire water splash when wading stream, OR dust puffs when driving on dirt haul roads
+    if (truckInRiver && Math.abs(this.truckSpeed) > 0.75) {
+      this.truckSplashAccum += dt * Math.abs(this.truckSpeed) * 3.8;
+      const waterY = getRiverSurfaceY(this.truckX) + 0.05;
+      while (this.truckSplashAccum >= 1) {
+        this.truckSplashAccum -= 1;
+        const side = Math.random() < 0.5 ? -1.15 : 1.15;
+        const tx = this.truckX - _truckFwd.x * 2.0 + _truckRight.x * side;
+        const tz = this.truckZ - _truckFwd.z * 2.0 + _truckRight.z * side;
+        this.dustSystem.emitWaterSplash(
+          tx,
+          waterY,
+          tz,
+          (Math.random() - 0.5) * 1.4,
+          0.95 + Math.random() * 0.85,
+          (Math.random() - 0.5) * 1.4,
+          0.26,
+          0.72,
+          0.55,
+          0.42,
+        );
+      }
+      this.truckDustAccum = 0;
+    } else if (Math.abs(this.truckSpeed) > 1.8) {
+      this.truckSplashAccum = 0;
       this.truckDustAccum += dt * Math.abs(this.truckSpeed) * 2.2;
       while (this.truckDustAccum >= 1) {
         this.truckDustAccum -= 1;
         const side = Math.random() < 0.5 ? -1.15 : 1.15;
         const tx = this.truckX - _truckFwd.x * 2.2 + _truckRight.x * side;
         const tz = this.truckZ - _truckFwd.z * 2.2 + _truckRight.z * side;
-        const ty = this.terrain.getHeightAt(tx, tz) + 0.14;
+        const ty = this.terrain.getDriveableSurfaceY(tx, tz) + 0.14;
         this.dustSystem.emitPuff(
           tx,
           ty,
@@ -3003,6 +3542,19 @@ export class SimulatorEngine {
   }
 
   private updateCamera(dt: number): void {
+    if (this.ambulanceRescue.isActive()) {
+      this.camera.up.set(0, 1, 0);
+      this.ambulanceRescue.getCameraFraming(this.terrain, _ambCamPos, _ambCamLook);
+      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _ambCamPos.x, 4.2, dt);
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _ambCamPos.y, 4.2, dt);
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _ambCamPos.z, 4.2, dt);
+      this.controls.target.x = THREE.MathUtils.damp(this.controls.target.x, _ambCamLook.x, 5.2, dt);
+      this.controls.target.y = THREE.MathUtils.damp(this.controls.target.y, _ambCamLook.y, 5.2, dt);
+      this.controls.target.z = THREE.MathUtils.damp(this.controls.target.z, _ambCamLook.z, 5.2, dt);
+      this.camera.lookAt(this.controls.target);
+      return;
+    }
+
     const isTruckCam = this.vehicleControlMode === 'truck';
 
     if (this.cameraMode === 'cab') {
@@ -3390,6 +3942,9 @@ export class SimulatorEngine {
       workersInjuredCount: this.environment.getInjuredWorkersCount(),
       lastNoticeText: this.lastNoticeText,
       recentDamagedParts: this.recentDamagedParts,
+      emergencyActive: this.ambulanceStatus.active,
+      emergencyRemainingSec: Math.ceil(this.ambulanceStatus.remainingSec),
+      emergencyPhaseLabel: this.ambulanceStatus.phaseLabel,
     });
   }
 
@@ -3524,7 +4079,10 @@ export class SimulatorEngine {
     const buildings = this.environment.getStaticBuildingColliders();
     const boulders = this.environment.boulderObstacles;
     const palms = this.environment.getStandingPalmObstacles();
+    const fallenPalms = this.environment.palmPlantation.getFallenTrunkObstacles();
+    const trees = this.environment.getPlayableTreeObstacles();
     const drums = this.environment.getFuelDrumCenters();
+    const poles = this.environment.getStaticPoleObstacles();
 
     let hitKind: ObstacleHitKind | null = null;
 
@@ -3547,7 +4105,7 @@ export class SimulatorEngine {
       }
       for (let i = 0; i < buildings.length; i++) {
         const b = buildings[i];
-        if (b.maxY > 2.2) {
+        if (b.maxY >= 0.4) {
           setObb2D(_vehObb, b.x, b.z, b.yaw, b.halfW, b.minL, b.maxL);
           if (this.solveObbForExcavator(_vehObb)) hitKind = hitKind ?? 'building';
         }
@@ -3564,10 +4122,28 @@ export class SimulatorEngine {
           hitKind = hitKind ?? 'palm';
         }
       }
+      for (let i = 0; i < fallenPalms.length; i++) {
+        const fp = fallenPalms[i];
+        if (this.pushOutCircleObstacle(fp.x, fp.z, fp.radius + 1.35)) {
+          hitKind = hitKind ?? 'palm';
+        }
+      }
+      for (let i = 0; i < trees.length; i++) {
+        const tr = trees[i];
+        if (this.pushOutCircleObstacle(tr.x, tr.z, tr.radius + 1.58)) {
+          hitKind = hitKind ?? 'palm';
+        }
+      }
       for (let i = 0; i < drums.length; i++) {
         const d = drums[i];
         if (this.pushOutCircleObstacle(d.x, d.z, 0.44 + 1.56)) {
           hitKind = hitKind ?? 'drum';
+        }
+      }
+      for (let i = 0; i < poles.length; i++) {
+        const sp = poles[i];
+        if (this.pushOutCircleObstacle(sp.x, sp.z, sp.radius + 1.54)) {
+          hitKind = hitKind ?? 'building';
         }
       }
     }
@@ -3613,7 +4189,7 @@ export class SimulatorEngine {
     const buildings = this.environment.getStaticBuildingColliders();
     for (let i = 0; i < buildings.length; i++) {
       const b = buildings[i];
-      if (b.maxY <= 2.2) continue;
+      if (b.maxY < 0.4) continue;
       setObb2D(_vehObb, b.x, b.z, b.yaw, b.halfW, b.minL, b.maxL);
       if (solveObbOverlap2D(_excChassisObb, _vehObb, _mtv) || solveObbOverlap2D(_excTurretObb, _vehObb, _mtv)) {
         return true;
@@ -3626,10 +4202,31 @@ export class SimulatorEngine {
         return true;
       }
     }
+    const trees = this.environment.getPlayableTreeObstacles();
+    for (let i = 0; i < trees.length; i++) {
+      const tr = trees[i];
+      if (Math.hypot(this.excX - tr.x, this.excZ - tr.z) < tr.radius + 1.50) {
+        return true;
+      }
+    }
+    const fallenPalms = this.environment.palmPlantation.getFallenTrunkObstacles();
+    for (let i = 0; i < fallenPalms.length; i++) {
+      const fp = fallenPalms[i];
+      if (Math.hypot(this.excX - fp.x, this.excZ - fp.z) < fp.radius + 1.28) {
+        return true;
+      }
+    }
     const drums = this.environment.getFuelDrumCenters();
     for (let i = 0; i < drums.length; i++) {
       const d = drums[i];
       if (Math.hypot(this.excX - d.x, this.excZ - d.z) < 0.42 + 1.52) {
+        return true;
+      }
+    }
+    const poles = this.environment.getStaticPoleObstacles();
+    for (let i = 0; i < poles.length; i++) {
+      const sp = poles[i];
+      if (Math.hypot(this.excX - sp.x, this.excZ - sp.z) < sp.radius + 1.48) {
         return true;
       }
     }
@@ -3692,9 +4289,16 @@ export class SimulatorEngine {
     const buildings = this.environment.getStaticBuildingColliders();
     for (let i = 0; i < buildings.length; i++) {
       const b = buildings[i];
-      if (b.maxY <= 2.2) continue;
+      if (b.maxY <= 1.1) continue;
       setObb2D(_vehObb, b.x, b.z, b.yaw, b.halfW, b.minL, b.maxL);
       if (solveObbOverlap2D(_excTurretObb, _vehObb, _mtv)) return 'building';
+    }
+    const trees = this.environment.getPlayableTreeObstacles();
+    for (let i = 0; i < trees.length; i++) {
+      const tr = trees[i];
+      if (tr.topY < this.excY + 1.05) continue;
+      setObb2D(_vehObb, tr.x, tr.z, 0, tr.radius, -tr.radius, tr.radius);
+      if (solveObbOverlap2D(_excTurretObb, _vehObb, _mtv)) return 'palm';
     }
     return null;
   }
@@ -3737,14 +4341,19 @@ export class SimulatorEngine {
 
     const sev = THREE.MathUtils.clamp(impactSpeed * 0.55, 0.75, 1.85);
     const damagedList: ('engine' | 'hydraulic' | 'teeth')[] = [];
+    this.bodyImpactSeverity = Math.min(
+      1,
+      this.bodyImpactSeverity + (kind === 'vehicle' ? 0.28 : 0.18) * sev,
+    );
 
     if (kind === 'vehicle') {
+      this.environment.applyDamageToHitVehicle(_colPos.set(cx, cy, cz), 2.85, sev);
       this.engineWearPct = Math.max(5, this.engineWearPct - 2.4 * sev);
       this.hydraulicWearPct = Math.max(5, this.hydraulicWearPct - 2.0 * sev);
       this.teethWearPct = Math.max(5, this.teethWearPct - 1.2 * sev);
       damagedList.push('engine', 'hydraulic', 'teeth');
       this.setNotice(
-        `Tabrakan kendaraan! Komponen rusak: Mesin (${Math.round(this.engineWearPct)}%), Hidrolik (${Math.round(this.hydraulicWearPct)}%), Gigi Sekop (${Math.round(this.teethWearPct)}%).`,
+        `Tabrakan kendaraan! Bodi lecet/ringsek & komponen rusak: Mesin (${Math.round(this.engineWearPct)}%), Hidrolik (${Math.round(this.hydraulicWearPct)}%), Gigi Sekop (${Math.round(this.teethWearPct)}%).`,
         6.5,
       );
     } else if (kind === 'building') {
@@ -3842,6 +4451,27 @@ export class SimulatorEngine {
     return false;
   }
 
+  private getAmbulanceObstacleContext(): AmbulanceObstacleContext {
+    return {
+      excChassisObb: _excChassisObb,
+      excTurretObb: _excTurretObb,
+      truckObb: _truckObb,
+      officeObb: _officeObb,
+      armPoints: _armPoints,
+      fleetColliders: this.environment.getFleetColliders(),
+      highwayTruckColliders: this.environment.getHighwayTruckColliders(),
+      staticBuildingColliders: this.environment.getStaticBuildingColliders(),
+      boulderObstacles: this.environment.boulderObstacles,
+      fuelDrumCenters: this.environment.getFuelDrumCenters(),
+      standingPalms: this.environment.getStandingPalmObstacles(),
+      fallenPalms: this.environment.palmPlantation.getFallenTrunkObstacles(),
+      playableTrees: this.environment.getPlayableTreeObstacles(),
+      barriers: this.environment.destructibleProps.getBarriers(),
+      smallTrees: this.environment.destructibleProps.getSmallTrees(),
+      staticPoles: this.environment.getStaticPoleObstacles(),
+    };
+  }
+
   public dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
@@ -3860,6 +4490,7 @@ export class SimulatorEngine {
     this.terrain.dispose();
     this.trackMarks.dispose();
     this.dustSystem.dispose();
+    this.ambulanceRescue.dispose();
     this.environment.dispose();
     this.materials.dispose();
     this.audio.dispose();

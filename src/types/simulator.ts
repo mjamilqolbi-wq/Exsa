@@ -231,6 +231,10 @@ export interface TelemetrySnapshot {
   contractsCompletedCount: number;
   lastNoticeText: string;
   recentDamagedParts: ('engine' | 'hydraulic' | 'teeth')[];
+  // Emergency Ambulance Evacuation Stoppage
+  emergencyActive: boolean;
+  emergencyRemainingSec: number;
+  emergencyPhaseLabel: string;
 }
 
 export const TIP_RESCUE_COST_RP = 180000;
